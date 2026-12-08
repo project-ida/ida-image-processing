@@ -232,21 +232,28 @@ def expected_tile_px(df_row, um_per_px_x, um_per_px_y):
     except Exception:
         return None
 
-def load_tile_pos_z_safe(images, pos_index: int, z_layer: int, single_band: bool, band_idx: int | None, exp_wh=None):
+def load_tile_pos_z_safe(ds, pos_index: int, z_layer: int, single_band: bool, band_idx: int | None, exp_wh=None):
     """
     Robust loader:
-      - reads one frame from NDTIFF lazily
-      - normalizes to either 3-band RGB or 1-band grayscale (early channel separation)
+      - reads one frame using its acquisition coordinates
+      - normalizes to either 3-band RGB or 1-band grayscale
       - validates against expected tile size if provided
-      - returns np.ndarray (H,W,C) for RGB or (H,W) for grayscale; or None on failure
+      - returns np.ndarray (H,W,C) for RGB or (H,W) for grayscale;
+        or None if missing or unreadable
     """
     try:
-        a = images[pos_index, 0, 0, z_layer]
-        try:
-            a = a.compute()
-        except Exception:
-            pass
-        a = np.asarray(a)
+        coords = dict(
+            position=pos_index,
+            time=next(iter(ds.axes["time"])),
+            channel=next(iter(ds.axes["channel"])),
+            z=z_layer
+        )
+
+        if not ds.has_image(**coords):
+            print(f"[warn] Missing image: position {pos_index}, Z-layer {z_layer}")
+            return None
+
+        a = np.asarray(ds.read_image(**coords))
 
         while a.ndim > 3 and a.shape[0] == 1:
             a = a[0]
@@ -273,6 +280,7 @@ def load_tile_pos_z_safe(images, pos_index: int, z_layer: int, single_band: bool
                 return None
 
         return a
+
     except MemoryError:
         return None
     except Exception:
@@ -432,7 +440,7 @@ def main():
         for r_probe in dfz.itertuples(index=False):
             pos_probe = int(getattr(r_probe, "PosIndex", int(r_probe.Index) // S))
             exp = expected_tile_px(r_probe, px_x_um, px_y_um)
-            a_probe = load_tile_pos_z_safe(images, pos_probe, z, single_band, band_idx, exp_wh=exp)
+            a_probe = load_tile_pos_z_safe(ds, pos_probe, z, single_band, band_idx, exp_wh=exp)
             if a_probe is None:
                 continue
             fmt = "ushort" if a_probe.dtype == np.uint16 else "uchar"
@@ -460,7 +468,7 @@ def main():
                 y0  = int(round(um_to_px_y(float(r.Y_rel_um))))
 
                 exp = expected_tile_px(r, px_x_um, px_y_um)
-                a   = load_tile_pos_z_safe(images, pos, z, single_band, band_idx, exp_wh=exp)
+                a   = load_tile_pos_z_safe(ds, pos, z, single_band, band_idx, exp_wh=exp)
                 if a is None:
                     bad_tiles += 1
                     continue
@@ -518,7 +526,7 @@ def main():
                 y0  = int(round(um_to_px_y(float(r.Y_rel_um))))
 
                 exp = expected_tile_px(r, px_x_um, px_y_um)
-                a   = load_tile_pos_z_safe(images, pos, z, single_band, band_idx, exp_wh=exp)
+                a   = load_tile_pos_z_safe(ds, pos, z, single_band, band_idx, exp_wh=exp)
                 if a is None:
                     bad_tiles += 1
                     continue

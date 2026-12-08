@@ -331,7 +331,38 @@ def main():
     summary = ds.summary_metadata
 
     # --- resolve pixel size (with graceful fallback to CLI & user message) ---
-    px_x_um, px_y_um = resolve_px_um(summary, ndpath, args.px_x_um, args.px_y_um)
+    cols = ["PixelSizeX_um", "PixelSizeY_um"]
+
+    cli_override = (
+        args.px_x_um is not None
+        and args.px_y_um is not None
+    )
+
+    if (
+        not cli_override
+        and all(c in df.columns for c in cols)
+        and not df[cols].isna().all().all()
+    ):
+        values = df[cols].apply(
+            pd.to_numeric, errors="coerce"
+        ).to_numpy(dtype=float)
+
+        if (
+            not np.isfinite(values).all()
+            or (values <= 0).any()
+            or not np.allclose(values, values[0], rtol=1e-6, atol=0)
+        ):
+            raise ValueError(
+                "Invalid or inconsistent CSV pixel calibration."
+            )
+
+        px_x_um, px_y_um = map(float, values[0])
+        print("[info] Using pixel calibration from summary_table.csv")
+
+    else:
+        px_x_um, px_y_um = resolve_px_um(
+            summary, ndpath, args.px_x_um, args.px_y_um
+        )
     um_to_px_x = lambda um: um / px_x_um
     um_to_px_y = lambda um: um / px_y_um
 

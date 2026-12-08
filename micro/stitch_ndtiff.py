@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import os, math, json, argparse, shutil
+import os, math, json, argparse, shutil, tempfile
 from pathlib import Path
 
 # enable libvips progress + set workers BEFORE importing pyvips
@@ -287,6 +287,120 @@ def load_tile_pos_z_safe(ds, pos_index: int, z_layer: int, single_band: bool, ba
         return None
 
 
+def save_stitched_layer(mosaic, tiff_path, prev_path, args, single_band, bgval, bg_rgb, SCALE):
+    # Save pyramidal BigTIFF and preview (same operations for both backends).
+    save_im = mosaic
+    try:
+        save_im = save_im.copy(interpretation="b-w" if single_band else "srgb")
+    except Exception:
+        pass
+
+    bg = bgval if single_band else bg_rgb
+    save_im = flip_canvas_if_needed(save_im, args.flip_x)
+    save_im = scale_canvas_if_needed(save_im, SCALE, background=bg)
+    save_im = rotate_canvas_if_needed(save_im, args.rotate, background=bg)
+
+    save_im.tiffsave(
+        str(tiff_path),
+        tile=True,
+        compression="lzw",
+        bigtiff=True,
+        pyramid=args.pyramid,
+        predictor=True,
+    )
+    print(f"✅ BigTIFF written: {tiff_path}")
+
+    s = min(1.0, args.preview_max / max(save_im.width, save_im.height))
+    prv = save_im.resize(s) if s < 1.0 else save_im
+    prv.pngsave(str(prev_path), compression=6)
+    print(f"✅ Preview PNG:   {prev_path}")
+
+
+def compose_disk_backed(ds, dfz, z, S, W, H, fmt, single_band, band_idx,
+                        px_x_um, px_y_um, bgval, bg_rgb, raw_path):
+    """Compose an integer canvas on disk, then expose it as a lazy VIPS image."""
+    dtype = np.dtype(np.uint16 if fmt == "ushort" else np.uint8)
+    bands = 1 if single_band else 3
+    shape = (H, W) if single_band else (H, W, bands)
+    interpretation = "b-w" if single_band else "srgb"
+    required = W * H * bands * dtype.itemsize
+    free = shutil.disk_usage(raw_path.parent).free
+    print(f"[info] Disk-backed canvas: {raw_path} ({required / 1024**3:.2f} GiB; "
+          f"{free / 1024**3:.2f} GiB free)", flush=True)
+    if free < required:
+        raise OSError(f"Insufficient free space for temporary canvas: {raw_path}")
+
+    # Allocate and initialise the file by writing bounded chunks. This also
+    # detects disk-full errors before modifying a memory-mapped file.
+    chunk_pixels = min(required // dtype.itemsize, (64 * 1024**2) // dtype.itemsize)
+    chunk = np.full(chunk_pixels, bgval, dtype=dtype).tobytes()
+    remaining = required
+    with raw_path.open("wb") as f, tqdm(total=required, desc=f"Z{z} init canvas",
+                                        unit="B", unit_scale=True, unit_divisor=1024) as progress:
+        while remaining:
+            n = min(remaining, len(chunk))
+            if f.write(chunk[:n]) != n:
+                raise OSError(f"Short write while initialising {raw_path}")
+            remaining -= n
+            progress.update(n)
+        f.flush()
+        os.fsync(f.fileno())
+    del chunk
+
+    # Later images overwrite earlier ones, just like VIPS insert(expand=False).
+    canvas = np.memmap(raw_path, dtype=dtype, mode="r+", shape=shape)
+    bad_tiles = 0
+    written = 0
+    try:
+        for r in tqdm(dfz.itertuples(index=False), total=len(dfz), desc=f"Z{z} compose"):
+            pos = int(getattr(r, "PosIndex", int(r.Index) // S))
+            x0 = int(round(float(r.X_rel_um) / px_x_um))
+            y0 = int(round(float(r.Y_rel_um) / px_y_um))
+
+            exp = expected_tile_px(r, px_x_um, px_y_um)
+            a = load_tile_pos_z_safe(ds, pos, z, single_band, band_idx, exp_wh=exp)
+            if a is None:
+                bad_tiles += 1
+                continue
+            a = a.astype(dtype, copy=False)
+
+            if single_band and a.ndim == 3 and a.shape[-1] == 1:
+                a = a[..., 0]
+            elif not single_band and a.ndim == 2:
+                a = a[..., None]  # broadcast a single band to RGB on assignment
+            if (single_band and a.ndim != 2) or (
+                not single_band and (a.ndim != 3 or a.shape[-1] not in (1, 3))
+            ):
+                raise ValueError(f"Unexpected tile shape at position {pos}, Z{z}: {a.shape}")
+
+            h, w = a.shape[:2]
+            # Clip at the fixed canvas boundaries, including negative offsets.
+            left, top = max(0, x0), max(0, y0)
+            right, bottom = min(W, x0 + w), min(H, y0 + h)
+            if left < right and top < bottom:
+                canvas[top:bottom, left:right] = a[top-y0:bottom-y0, left-x0:right-x0]
+            del a
+            written += 1
+            if written % 128 == 0:
+                canvas.flush()
+        canvas.flush()
+    finally:
+        del canvas
+
+    # Preserve the old VIPS arithmetic/insert output format, which can be
+    # floating point even when the input tiles are integers. The DZI generator
+    # selects its contrast-normalisation algorithm based on that format.
+    bg = bgval if single_band else bg_rgb
+    probe = pyvips.Image.black(1, 1, bands=bands).cast(fmt).copy(interpretation=interpretation)
+    legacy_fmt = (probe + bg).insert(probe, 0, 0).format
+    mosaic = pyvips.Image.rawload(str(raw_path), W, H, bands,
+                                 format=fmt, interpretation=interpretation)
+    if mosaic.format != legacy_fmt:
+        mosaic = mosaic.cast(legacy_fmt)
+    print(f"[info] Temporary canvas format: {fmt}; preserving legacy mosaic format: {legacy_fmt}")
+    return mosaic, bad_tiles
+
+
 # ---------- main ----------
 def main():
     ap = argparse.ArgumentParser(description="Stitch NDTIFF tiles to pyramidal BigTIFF per Z layer (optional feather).")
@@ -298,6 +412,8 @@ def main():
                     help="Flip the final stitched image left/right before rotation.")
     ap.add_argument("--rotate", type=float, default=0.0, help="Optional rotation in degrees (CCW) applied to the final stitched image.")
     ap.add_argument("--feather-px", type=int, default=0, help="Feather width in pixels (0 = no feather)")
+    ap.add_argument("--stitch-backend", choices=["disk", "memory"], default="disk",
+                    help="Non-feathered stitching backend (default: disk; memory retains the legacy implementation)")
     ap.add_argument("--background", choices=["white","black"], default="white")
     ap.add_argument("--pyramid", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--preview-max", type=int, default=1600)
@@ -511,8 +627,33 @@ def main():
                 bgim = (pyvips.Image.black(W, H, bands=3) + bg_rgb).cast(fmt)
                 mosaic = (wacc > 0).ifthenelse(outf, bgim).copy(interpretation="srgb")
 
+        elif args.stitch_backend == "disk":
+            # Keep scratch data on the acquisition filesystem. Disable the
+            # VIPS operation cache for this layer so it cannot retain the raw
+            # file mapping after the temporary directory is removed.
+            cache_max = pyvips.cache_get_max()
+            pyvips.cache_set_max(0)
+            try:
+                with tempfile.TemporaryDirectory(prefix=f".stitching_Z{z}_", dir=ndpath) as workdir:
+                    raw_path = Path(workdir) / "canvas.raw"
+                    mosaic, bad_tiles = compose_disk_backed(
+                        ds, dfz, z, S, W, H, fmt, single_band, band_idx,
+                        px_x_um, px_y_um, bgval, bg_rgb, raw_path
+                    )
+                    try:
+                        if bad_tiles:
+                            print(f"[warn] Z{z}: skipped {bad_tiles} tile(s) due to size/header/read issues.")
+                        save_stitched_layer(mosaic, tiff_path, prev_path, args,
+                                            single_band, bgval, bg_rgb, SCALE)
+                    finally:
+                        del mosaic
+                print(f"[info] Removed temporary canvas for Z{z}.")
+            finally:
+                pyvips.cache_set_max(cache_max)
+            continue
+
         else:
-            # simple fast insert
+            # simple fast insert (legacy in-memory backend)
             if single_band:
                 mosaic = (pyvips.Image.black(W, H).cast(fmt)
                           .copy(interpretation="b-w")) + bgval
@@ -553,34 +694,8 @@ def main():
         if bad_tiles:
             print(f"[warn] Z{z}: skipped {bad_tiles} tile(s) due to size/header/read issues.")
 
-        # save pyramidal BigTIFF (VIPS_PROGRESS prints progress)
-        save_im = mosaic
-        try:
-            save_im = save_im.copy(interpretation="b-w" if single_band else "srgb")
-        except Exception:
-            pass
-
-        # Apply global flip + scale + rotation.
-        bg = bgval if single_band else bg_rgb
-        save_im = flip_canvas_if_needed(save_im, args.flip_x)
-        save_im = scale_canvas_if_needed(save_im, SCALE, background=bg)
-        save_im = rotate_canvas_if_needed(save_im, args.rotate, background=bg)
-
-        save_im.tiffsave(
-            str(tiff_path),
-            tile=True,
-            compression="lzw",
-            bigtiff=True,
-            pyramid=args.pyramid,
-            predictor=True,
-        )
-        print(f"✅ BigTIFF written: {tiff_path}")
-
-        # preview
-        s = min(1.0, args.preview_max / max(save_im.width, save_im.height))
-        prv = save_im.resize(s) if s < 1.0 else save_im
-        prv.pngsave(str(prev_path), compression=6)
-        print(f"✅ Preview PNG:   {prev_path}")
+        save_stitched_layer(mosaic, tiff_path, prev_path, args,
+                            single_band, bgval, bg_rgb, SCALE)
 
     print("All done.")
 

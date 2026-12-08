@@ -217,3 +217,5 @@ archive/
 
 # Mac OS
 .DS_Store
+
+stage position list/

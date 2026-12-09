@@ -252,10 +252,6 @@ def choose_window(
                 why += " (bg ignored)"
             return lo, hi, why
         # floats -> sample
-        try:
-            vmin, vmax = float(band0.min()), float(band0.max())
-        except Exception:
-            vmin, vmax = 0.0, 1.0
         target = 4_000_000.0
         scale = max((band0.width * band0.height) / target, 1.0)
         band_s = band0.resize(1.0 / math.sqrt(scale)) if scale > 1.0 else band0
@@ -456,15 +452,11 @@ def main():
 
         print(f"\n=== Processing {tif.name} ===")
 
-        # PASS 1: open + quick scan
-        print("  [PASS 1/3] Scanning input (native read, no coercion)...")
+        # PASS 1: open + report metadata without scanning the pixels
+        print("  [PASS 1/3] Opening input...")
         img_native = open_native(tif)
-        try:
-            nmin, nmax = img_native.min(), img_native.max()
-            print(f"    native range {nmin}..{nmax} ({img_native.format}), "
-                  f"bands={img_native.bands}, {img_native.width}×{img_native.height}")
-        except Exception:
-            pass
+        print(f"    native format: {img_native.format}, "
+              f"bands={img_native.bands}, {img_native.width}×{img_native.height}")
 
         # Optional histogram of the *native* domain
         if args.show_hist:

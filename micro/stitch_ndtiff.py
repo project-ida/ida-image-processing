@@ -287,6 +287,43 @@ def load_tile_pos_z_safe(ds, pos_index: int, z_layer: int, single_band: bool, ba
         return None
 
 
+def write_preview_from_tiff(tiff_path, prev_path, max_side):
+    """Make a preview from the smallest stored TIFF level large enough for it."""
+    preview = pyvips.Image.tiffload(str(tiff_path), page=0, access="random")
+    n_pages = int(preview.get("n-pages")) if preview.get_typeof("n-pages") else 1
+    page = 0
+
+    for candidate_page in range(1, n_pages):
+        if max(preview.width, preview.height) <= max_side:
+            break
+        candidate = pyvips.Image.tiffload(
+            str(tiff_path), page=candidate_page, access="random"
+        )
+        if (candidate.width > preview.width or candidate.height > preview.height
+                or (candidate.width, candidate.height) == (preview.width, preview.height)):
+            break  # A same-sized page is not a reduced pyramid level.
+        if max(candidate.width, candidate.height) < max_side:
+            break
+        if candidate.format != preview.format or candidate.bands != preview.bands:
+            raise ValueError("TIFF pyramid levels have inconsistent pixel formats or bands")
+        preview, page = candidate, candidate_page
+
+    print(f"[info] Preview source: TIFF page {page}, "
+          f"{preview.width}×{preview.height}", flush=True)
+    if page == 0 and max(preview.width, preview.height) > max_side:
+        print("[info] No suitable reduced TIFF level; resizing the full-resolution image.",
+              flush=True)
+
+    # The stitcher uses display-range RGB values, including in float TIFFs.
+    # Restore that interpretation after loading, without changing pixel values.
+    preview = preview.copy(interpretation="b-w" if preview.bands == 1 else "srgb")
+    scale = min(1.0, max_side / max(preview.width, preview.height))
+    if scale < 1.0:
+        preview = preview.resize(scale)
+    preview.pngsave(str(prev_path), compression=6)
+    print(f"✅ Preview PNG:   {prev_path}")
+
+
 def save_stitched_layer(mosaic, tiff_path, prev_path, args, single_band, bgval, bg_rgb, SCALE):
     # Save pyramidal BigTIFF and preview (same operations for both backends).
     save_im = mosaic
@@ -310,10 +347,7 @@ def save_stitched_layer(mosaic, tiff_path, prev_path, args, single_band, bgval, 
     )
     print(f"✅ BigTIFF written: {tiff_path}")
 
-    s = min(1.0, args.preview_max / max(save_im.width, save_im.height))
-    prv = save_im.resize(s) if s < 1.0 else save_im
-    prv.pngsave(str(prev_path), compression=6)
-    print(f"✅ Preview PNG:   {prev_path}")
+    write_preview_from_tiff(tiff_path, prev_path, args.preview_max)
 
 
 def compose_disk_backed(ds, dfz, z, S, W, H, fmt, single_band, band_idx,
@@ -541,11 +575,7 @@ def main():
             print(f"[skip] {tiff_path} exists.")
             if not prev_path.exists():
                 try:
-                    im = pyvips.Image.new_from_file(str(tiff_path), access="sequential")
-                    s = min(1.0, args.preview_max / max(im.width, im.height))
-                    prv = im.resize(s) if s < 1.0 else im
-                    prv.pngsave(str(prev_path), compression=6)
-                    print(f"✅ Preview (from existing): {prev_path}")
+                    write_preview_from_tiff(tiff_path, prev_path, args.preview_max)
                 except Exception as e:
                     print(f"[warn] cannot create preview from existing TIFF: {e}")
             continue

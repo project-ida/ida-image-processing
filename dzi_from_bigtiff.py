@@ -24,6 +24,37 @@ def open_native(tif_path: Path) -> pyvips.Image:
     """Open BigTIFF with random access without type/colour changes."""
     return pyvips.Image.new_from_file(str(tif_path), access="random", page=0)
 
+
+def open_pyramid_sample(
+    tif_path: Path, img_native: pyvips.Image, max_pixels: int = 4_000_000
+) -> pyvips.Image:
+    """Select a stored reduced TIFF page for a bounded percentile sample."""
+    sample = img_native
+    n_pages = int(sample.get("n-pages")) if sample.get_typeof("n-pages") else 1
+    page = 0
+
+    for candidate_page in range(1, n_pages):
+        if sample.width * sample.height <= max_pixels:
+            break
+        candidate = pyvips.Image.tiffload(
+            str(tif_path), page=candidate_page, access="random"
+        )
+        if (candidate.width > sample.width or candidate.height > sample.height
+                or (candidate.width, candidate.height) == (sample.width, sample.height)):
+            break  # A same-sized page is not a reduced pyramid level.
+        if candidate.format != img_native.format or candidate.bands != img_native.bands:
+            raise ValueError("TIFF pyramid levels have inconsistent pixel formats or bands")
+        sample, page = candidate, candidate_page
+
+    print(f"    Percentile source: TIFF page {page}, "
+          f"{sample.width}×{sample.height}", flush=True)
+    if sample.width * sample.height > max_pixels:
+        print("    No small enough stored level; resizing the selected image for percentiles.",
+              flush=True)
+        sample = sample.resize(math.sqrt(max_pixels / (sample.width * sample.height)))
+    return sample
+
+
 # ---- numpy bridge for tiny vips images (histograms etc.) ---------------------
 _VIPS2NP = {
     "uchar":  "uint8",  "char":   "int8",
@@ -410,6 +441,9 @@ def parse_args():
                    help="How to window native values before 8-bit mapping (default: percentile)")
     p.add_argument("--clip-percent", type=float, default=1.0,
                    help="Clip percent for --norm percentile (default 1.0)")
+    p.add_argument("--contrast-source", choices=["full", "pyramid"], default="full",
+                   help="Source for percentile estimates: full-resolution input or a stored "
+                        "TIFF pyramid level (default: full; other normalization modes are unchanged)")
     p.add_argument("--lo", type=float, default=None,
                    help="Absolute lo for --norm fixed")
     p.add_argument("--hi", type=float, default=None,
@@ -472,9 +506,12 @@ def main():
 
         # Decide window and map to 8-bit
         print("  [PASS 2/3] Computing window + mapping to 8-bit for DZI...")
-        bg_value = _resolve_background_value(img_native, args) if args.ignore_background else None
+        window_image = img_native
+        if args.norm == "percentile" and args.contrast_source == "pyramid":
+            window_image = open_pyramid_sample(tif, img_native)
+        bg_value = _resolve_background_value(window_image, args) if args.ignore_background else None
         lo, hi, why = choose_window(
-            img_native,
+            window_image,
             args.norm,
             args.clip_percent,
             args.lo,

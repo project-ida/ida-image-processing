@@ -324,8 +324,10 @@ def run_processing(
         str(stitched_dir),
         "--split-channel",
         "--no-skip-if-exists",   # force regeneration of DZIs
+        "--contrast-source", "pyramid",
         "--ignore-background",
         "--background", "white",
+        "--background-value", "255",  # white fill used by stitch_ndtiff.py
     ]
     log_msg = f"Would run: {' '.join(cmd2)}" if dry_run else f"Running: {' '.join(cmd2)}"
     log_ds(ds_dir, log_msg, dry_run=dry_run)

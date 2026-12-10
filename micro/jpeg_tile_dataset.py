@@ -1,0 +1,160 @@
+"""Bounded-memory reader for the ida-jpeg-tiles-v1 interchange contract."""
+import json
+import math
+from pathlib import Path, PurePosixPath
+
+import numpy as np
+import pandas as pd
+from PIL import Image
+
+SCHEMA = "ida-jpeg-tiles-v1"
+COLUMNS = "Index PosIndex Z_layer Z_offset_um Z_base_um Z_um Label GridRow GridCol X_um Y_um X_rel_um Y_rel_um Z_rel_um TileWidth_um TileHeight_um TileWidth_px TileHeight_px PixelSizeX_um PixelSizeY_um File FocusScore SourceZLayer Derived Sequence TargetX_um TargetY_um TargetZ_um".split()
+
+
+def jpeg_manifest_metadata(root, df):
+    """Never silently interpret an advertised or partial JPEG dataset as NDTiff."""
+    path = Path(root) / "scan.json"
+    metadata = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
+    if not isinstance(metadata, dict):
+        raise ValueError("scan.json must contain an object")
+    if "File" in df.columns or metadata.get("export_schema") == SCHEMA or metadata.get("export_format") == "jpeg":
+        if metadata.get("export_schema") != SCHEMA or "File" not in df.columns:
+            raise ValueError("JPEG input requires ida-jpeg-tiles-v1 and a File column")
+        return metadata
+    return None
+
+
+class JpegTileDataset:
+    strict_reads = True
+
+    def __init__(self, root, df=None, metadata=None):
+        self.root = Path(root).resolve()
+        self.df = pd.read_csv(self.root / "summary_table.csv") if df is None else df.copy()
+        metadata = jpeg_manifest_metadata(self.root, self.df) if metadata is None else metadata
+        if not metadata or metadata.get("export_schema") != SCHEMA or metadata.get("status") != "complete":
+            raise ValueError("JPEG scan must use ida-jpeg-tiles-v1 and have status complete")
+        self.layers = metadata.get("exported_z_layers")
+        if self.layers not in ([0], list(range(6))):
+            raise ValueError("exported_z_layers must be [0] or [0,1,2,3,4,5]")
+        df = self.df
+        missing = set(COLUMNS) - set(df.columns)
+        if missing or df.empty:
+            raise ValueError(f"Empty JPEG manifest or missing columns: {sorted(missing)}")
+        for col in set(COLUMNS) - {"Label", "File"}:
+            df[col] = pd.to_numeric(df[col], errors="raise")
+            if not np.isfinite(df[col]).all():
+                raise ValueError(f"Non-finite {col}")
+        for col in "Index PosIndex Z_layer GridRow GridCol TileWidth_px TileHeight_px SourceZLayer Derived Sequence".split():
+            if ((df[col] < 0) | (df[col] != np.floor(df[col]))).any():
+                raise ValueError(f"{col} must contain nonnegative integers")
+        if df.duplicated(["PosIndex", "Z_layer"]).any() or df.Index.duplicated().any():
+            raise ValueError("Duplicate JPEG key or Index")
+        for col in "PixelSizeX_um PixelSizeY_um TileWidth_px TileHeight_px TileWidth_um TileHeight_um".split():
+            if (df[col] <= 0).any() or not np.allclose(df[col], df[col].iloc[0], rtol=1e-9, atol=0):
+                raise ValueError(f"Invalid or inconsistent {col}")
+        if not np.allclose(df.PixelSizeX_um, df.PixelSizeY_um, rtol=1e-9, atol=0):
+            raise ValueError("Anisotropic calibration is unsupported for JPEG viewer workflow")
+        for axis in ("Width", "Height"):
+            px = "X" if axis == "Width" else "Y"
+            if not np.allclose(df[f"Tile{axis}_um"], df[f"Tile{axis}_px"] * df[f"PixelSize{px}_um"], rtol=1e-9, atol=0):
+                raise ValueError(f"Tile{axis}_um does not match calibration")
+        ncols, nrows = int(df.GridCol.max()) + 1, int(df.GridRow.max()) + 1
+        if len(df) != ncols * nrows * len(self.layers):
+            raise ValueError("Incomplete rectangular grid or missing layer")
+        if set(df.Z_layer) != set(self.layers) or not (df.PosIndex == df.GridRow * ncols + df.GridCol).all():
+            raise ValueError("Layer declaration or row-major PosIndex mismatch")
+        if not (df.Index == df.PosIndex * len(self.layers) + df.Z_layer).all():
+            raise ValueError("Index does not match PosIndex and Z_layer")
+        if (df[["X_rel_um", "Y_rel_um"]] < 0).any().any():
+            raise ValueError("Negative planned offsets")
+        for col, grid in (("X_rel_um", "GridCol"), ("Y_rel_um", "GridRow")):
+            coords = df.groupby(grid)[col]
+            if (coords.nunique() != 1).any():
+                raise ValueError(f"Inconsistent geometry: {col}")
+            values = coords.first().sort_index().to_numpy()
+            if values[0] != 0 or (len(values) > 1 and (np.diff(values).min() <= 0 or not np.allclose(np.diff(values), np.diff(values)[0]))):
+                raise ValueError(f"Invalid nominal grid spacing: {col}")
+        if not np.allclose(df.Z_rel_um, df.Z_um - df.Z_base_um, atol=1e-8, rtol=1e-9):
+            raise ValueError("Z_rel_um does not match readback offset")
+        offsets = metadata.get("physical_z_offsets_um")
+        expected = [0] if len(self.layers) == 1 else None
+        if not isinstance(offsets, list) or len(offsets) != (1 if expected else 5) or not np.isfinite(offsets).all():
+            raise ValueError("Invalid physical_z_offsets_um")
+        if expected is None:
+            d = offsets[3]
+            expected = [-2*d, -d, 0, d, 2*d]
+            if d <= 0:
+                raise ValueError("Physical Z step must be positive")
+        if not np.allclose(offsets, expected):
+            raise ValueError("Invalid physical Z offsets")
+        for pos, rows in df.groupby("PosIndex"):
+            if set(rows.Z_layer) != set(self.layers) or rows.Sequence.nunique() != 1:
+                raise ValueError(f"Incomplete layers or inconsistent Sequence at {pos}")
+            physical = rows[rows.Z_layer < 5]
+            if not (physical.Derived == 0).all() or not (physical.SourceZLayer == physical.Z_layer).all():
+                raise ValueError("Invalid physical source metadata")
+            if not np.allclose(physical.Z_offset_um, [offsets[int(z)] for z in physical.Z_layer]):
+                raise ValueError("Physical offset disagrees with scan.json")
+            if len(self.layers) == 6:
+                derived = rows[rows.Z_layer == 5].iloc[0]
+                source = physical[physical.Z_layer == derived.SourceZLayer]
+                if derived.Derived != 1 or source.empty:
+                    raise ValueError("Invalid derived source")
+                copy_cols = "Z_offset_um Z_base_um Z_um Z_rel_um X_um Y_um TargetX_um TargetY_um TargetZ_um FocusScore".split()
+                if not np.allclose(derived[copy_cols].to_numpy(dtype=float), source.iloc[0][copy_cols].to_numpy(dtype=float), rtol=1e-9, atol=1e-8):
+                    raise ValueError("Derived metadata differs from its source")
+                winner = physical.assign(distance=physical.Z_offset_um.abs()).sort_values(["FocusScore", "distance", "Z_layer"], ascending=[False, True, True]).iloc[0]
+                if derived.SourceZLayer != winner.Z_layer:
+                    raise ValueError("Derived source is not the best-focus winner")
+        if sorted(df.groupby("PosIndex").Sequence.first()) != list(range(nrows*ncols)):
+            raise ValueError("Sequence must enumerate XY visits")
+        # Counts are optional; v1 does not prescribe a name for nested status counts.
+        for key in ("row_count", "exported_row_count"):
+            if key in metadata and metadata[key] != len(df):
+                raise ValueError(f"scan.json {key} disagrees with manifest")
+        self.axes = {"time": [0], "channel": [0], "position": sorted(df.PosIndex.unique()), "z": self.layers}
+        self.paths = {}
+        self.size = (int(df.TileWidth_px.iloc[0]), int(df.TileHeight_px.iloc[0]))
+        for row in df.itertuples(index=False):
+            path = self._path(row.File)
+            self.paths[(int(row.PosIndex), int(row.Z_layer))] = path
+            # Full decode once in preflight, retaining only one tile at a time.
+            self._read(path)
+
+    def _path(self, value):
+        if not isinstance(value, str) or not value or not value.isascii() or "\\" in value or ":" in value:
+            raise ValueError(f"Unsafe JPEG File: {value!r}")
+        path = PurePosixPath(value)
+        if path.is_absolute() or ".." in path.parts:
+            raise ValueError(f"Unsafe JPEG File: {value!r}")
+        resolved = (self.root / path).resolve()
+        if not resolved.is_relative_to(self.root) or not resolved.is_file():
+            raise ValueError(f"Missing JPEG or path escapes dataset: {value}")
+        return resolved
+
+    def _read(self, path):
+        try:
+            if not path.resolve().is_relative_to(self.root):
+                raise ValueError("Path escapes dataset")
+            with Image.open(path) as im:
+                if im.format != "JPEG" or im.mode not in ("L", "RGB") or im.size != self.size:
+                    raise ValueError(f"Expected L/RGB JPEG with dimensions {self.size}")
+                return np.array(im)
+        except Exception as exc:
+            raise ValueError(f"Unreadable JPEG {path}: {exc}") from exc
+
+    def has_image(self, *, position, z, time=0, channel=0):
+        return time == channel == 0 and (position, z) in self.paths
+
+    def read_image(self, *, position, z, time=0, channel=0):
+        if not self.has_image(position=position, z=z, time=time, channel=channel):
+            raise ValueError(f"Missing JPEG position={position}, z={z}")
+        return self._read(self.paths[(position, z)])
+
+    def validate_config(self, width, height):
+        path = self.root / "config.txt"
+        config = dict(line.strip().split("=", 1) for line in path.read_text(encoding="utf-8-sig").splitlines() if "=" in line and not line.lstrip().startswith("#"))
+        expected = dict(um_per_px=float(self.df.PixelSizeX_um.iloc[0]), scale=1, rotation=0, shift_x_px=0, shift_y_px=0, total_width_px=width, total_height_px=height)
+        for key, value in expected.items():
+            if key not in config or not math.isclose(float(config[key]), value, rel_tol=1e-9, abs_tol=0):
+                raise ValueError(f"config.txt {key} must be {value}; file was not overwritten")

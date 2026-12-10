@@ -10,7 +10,17 @@ import numpy as np
 import pandas as pd
 import pyvips
 from tqdm import tqdm
-from ndstorage import Dataset
+try:
+    from .jpeg_tile_dataset import JpegTileDataset, jpeg_manifest_metadata
+except ImportError:
+    from jpeg_tile_dataset import JpegTileDataset, jpeg_manifest_metadata
+
+
+def pos_index(row, slices):
+    """Only evaluate the historical Index fallback when PosIndex is absent."""
+    if hasattr(row, "PosIndex"):
+        return int(row.PosIndex)
+    return int(row.Index) // slices
 
 
 # ---------- helpers ----------
@@ -250,6 +260,8 @@ def load_tile_pos_z_safe(ds, pos_index: int, z_layer: int, single_band: bool, ba
         )
 
         if not ds.has_image(**coords):
+            if getattr(ds, "strict_reads", False):
+                raise ValueError(f"Missing JPEG position={pos_index}, z={z_layer}")
             print(f"[warn] Missing image: position {pos_index}, Z-layer {z_layer}")
             return None
 
@@ -275,15 +287,17 @@ def load_tile_pos_z_safe(ds, pos_index: int, z_layer: int, single_band: bool, ba
         if exp_wh is not None:
             aw = a.shape[1]
             ah = a.shape[0]
-            tol = 5
+            tol = 0 if getattr(ds, "strict_reads", False) else 5
             if not (abs(aw - exp_wh[0]) <= tol and abs(ah - exp_wh[1]) <= tol):
+                if getattr(ds, "strict_reads", False):
+                    raise ValueError(f"JPEG dimensions changed at position {pos_index}, z={z_layer}")
                 return None
 
         return a
 
-    except MemoryError:
-        return None
     except Exception:
+        if getattr(ds, "strict_reads", False):
+            raise
         return None
 
 
@@ -387,7 +401,7 @@ def compose_disk_backed(ds, dfz, z, S, W, H, fmt, single_band, band_idx,
     written = 0
     try:
         for r in tqdm(dfz.itertuples(index=False), total=len(dfz), desc=f"Z{z} compose"):
-            pos = int(getattr(r, "PosIndex", int(r.Index) // S))
+            pos = pos_index(r, S)
             x0 = int(round(float(r.X_rel_um) / px_x_um))
             y0 = int(round(float(r.Y_rel_um) / px_y_um))
 
@@ -483,10 +497,30 @@ def main():
     # Base name for outputs: dataset folder name
     base_name = ndpath.name
 
-    df = must_have_columns(pd.read_csv(csv_path))
-    ds = Dataset(str(ndpath))
-    images = ds.as_array()
-    summary = ds.summary_metadata
+    df = pd.read_csv(csv_path)
+    jpeg_metadata = jpeg_manifest_metadata(ndpath, df)
+    if jpeg_metadata is not None:
+        if (args.scale != 1.0 or args.flip_x or args.rotate != 0 or args.feather_px != 0
+                or args.channel != "rgb" or args.px_x_um is not None or args.px_y_um is not None):
+            raise ValueError("JPEG v1 requires --scale 1.0 --channel rgb, no flip, rotation, feather or calibration overrides")
+        ds = JpegTileDataset(ndpath, df, jpeg_metadata)
+        df = ds.df.sort_values(["PosIndex", "Z_layer"])
+        images, summary = None, {"Slices": len(ds.layers)}
+        # Refuse partial reuse; every layer in a run must come from the same input.
+        expected_tiffs = {f"{base_name}_Z{z}.tif" for z in ds.layers}
+        if any(p.name not in expected_tiffs for p in out_dir.glob(f"{base_name}_Z*.tif")):
+            raise ValueError("Output contains stale JPEG layers; choose a fresh output directory")
+        if any(out_dir.glob("*.dzi")) or any(out_dir.glob("*_files")):
+            raise ValueError("Output contains DZI artifacts; choose a fresh output directory for a consistent rerun")
+        if any(out_dir.glob(f"{base_name}_Z*.tif")) and not args.overwrite:
+            raise ValueError("JPEG output exists; use a fresh output directory or --overwrite")
+        print("[info] JPEG RGB processing needs disk space for a 3-byte/pixel scratch canvas plus BigTIFFs and DZI tiles.")
+    else:
+        from ndstorage import Dataset
+        df = must_have_columns(df)
+        ds = Dataset(str(ndpath))
+        images = ds.as_array()
+        summary = ds.summary_metadata
 
     # --- resolve pixel size (with graceful fallback to CLI & user message) ---
     cols = ["PixelSizeX_um", "PixelSizeY_um"]
@@ -538,6 +572,9 @@ def main():
     SCALE = float(args.scale)
     W = max(1, int(Wn))
     H = max(1, int(Hn))
+    if jpeg_metadata is not None:
+        ds.validate_config(W, H)
+        args.jpeg_expected_size = (W, H)
     print(f"Canvas (native): {Wn}×{Hn}  |  scale={SCALE}  flip_x={args.flip_x}  rotate={args.rotate}")
 
     bgval = 255 if args.background.lower() == "white" else 0
@@ -584,7 +621,7 @@ def main():
         fmt = "uchar"  # default
         probe_done = False
         for r_probe in dfz.itertuples(index=False):
-            pos_probe = int(getattr(r_probe, "PosIndex", int(r_probe.Index) // S))
+            pos_probe = pos_index(r_probe, S)
             exp = expected_tile_px(r_probe, px_x_um, px_y_um)
             a_probe = load_tile_pos_z_safe(ds, pos_probe, z, single_band, band_idx, exp_wh=exp)
             if a_probe is None:
@@ -609,7 +646,7 @@ def main():
             wacc = pyvips.Image.black(W, H).cast("float")
 
             for r in tqdm(dfz.itertuples(index=False), total=len(dfz), desc=f"Z{z} compose"):
-                pos = int(getattr(r, "PosIndex", int(r.Index) // S))
+                pos = pos_index(r, S)
                 x0  = int(round(um_to_px_x(float(r.X_rel_um))))
                 y0  = int(round(um_to_px_y(float(r.Y_rel_um))))
 
@@ -692,7 +729,7 @@ def main():
                           .copy(interpretation="srgb")) + bg_rgb
 
             for r in tqdm(dfz.itertuples(index=False), total=len(dfz), desc=f"Z{z} compose"):
-                pos = int(getattr(r, "PosIndex", int(r.Index) // S))
+                pos = pos_index(r, S)
                 x0  = int(round(um_to_px_x(float(r.X_rel_um))))
                 y0  = int(round(um_to_px_y(float(r.Y_rel_um))))
 

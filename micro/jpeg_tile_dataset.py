@@ -33,9 +33,30 @@ class JpegTileDataset:
         metadata = jpeg_manifest_metadata(self.root, self.df) if metadata is None else metadata
         if not metadata or metadata.get("export_schema") != SCHEMA or metadata.get("status") != "complete":
             raise ValueError("JPEG scan must use ida-jpeg-tiles-v1 and have status complete")
+        offsets = metadata.get("physical_z_offsets_um")
+        if (not isinstance(offsets, list) or not offsets or len(offsets) % 2 == 0
+                or any(type(value) not in (int, float) for value in offsets)):
+            raise ValueError("physical_z_offsets_um must contain a positive odd number of numeric offsets")
+        offsets = np.asarray(offsets, dtype=float)
+        physical_count = len(offsets)
+        if not np.isfinite(offsets).all():
+            raise ValueError("Physical Z offsets must be finite")
+        if physical_count == 1:
+            expected_offsets = np.array([0.0])
+        else:
+            if not (np.diff(offsets) > 0).all():
+                raise ValueError("Physical Z offsets must be strictly increasing")
+            middle = physical_count // 2
+            step = offsets[middle + 1] - offsets[middle]
+            expected_offsets = np.arange(-middle, middle + 1) * step
+        if not np.allclose(offsets, expected_offsets, rtol=1e-9, atol=1e-8):
+            raise ValueError("Physical Z offsets must be symmetric around zero and equally spaced")
+        exported_count = 1 if physical_count == 1 else physical_count + 1
         self.layers = metadata.get("exported_z_layers")
-        if self.layers not in ([0], list(range(6))):
-            raise ValueError("exported_z_layers must be [0] or [0,1,2,3,4,5]")
+        if (not isinstance(self.layers, list)
+                or any(type(z) is not int for z in self.layers)
+                or self.layers != list(range(exported_count))):
+            raise ValueError(f"exported_z_layers must be consecutive indices 0 through {exported_count - 1}")
         df = self.df
         missing = set(COLUMNS) - set(df.columns)
         if missing or df.empty:
@@ -76,27 +97,16 @@ class JpegTileDataset:
                 raise ValueError(f"Invalid nominal grid spacing: {col}")
         if not np.allclose(df.Z_rel_um, df.Z_um - df.Z_base_um, atol=1e-8, rtol=1e-9):
             raise ValueError("Z_rel_um does not match readback offset")
-        offsets = metadata.get("physical_z_offsets_um")
-        expected = [0] if len(self.layers) == 1 else None
-        if not isinstance(offsets, list) or len(offsets) != (1 if expected else 5) or not np.isfinite(offsets).all():
-            raise ValueError("Invalid physical_z_offsets_um")
-        if expected is None:
-            d = offsets[3]
-            expected = [-2*d, -d, 0, d, 2*d]
-            if d <= 0:
-                raise ValueError("Physical Z step must be positive")
-        if not np.allclose(offsets, expected):
-            raise ValueError("Invalid physical Z offsets")
         for pos, rows in df.groupby("PosIndex"):
             if set(rows.Z_layer) != set(self.layers) or rows.Sequence.nunique() != 1:
                 raise ValueError(f"Incomplete layers or inconsistent Sequence at {pos}")
-            physical = rows[rows.Z_layer < 5]
+            physical = rows[rows.Z_layer < physical_count]
             if not (physical.Derived == 0).all() or not (physical.SourceZLayer == physical.Z_layer).all():
                 raise ValueError("Invalid physical source metadata")
             if not np.allclose(physical.Z_offset_um, [offsets[int(z)] for z in physical.Z_layer]):
                 raise ValueError("Physical offset disagrees with scan.json")
-            if len(self.layers) == 6:
-                derived = rows[rows.Z_layer == 5].iloc[0]
+            if physical_count > 1:
+                derived = rows[rows.Z_layer == physical_count].iloc[0]
                 source = physical[physical.Z_layer == derived.SourceZLayer]
                 if derived.Derived != 1 or source.empty:
                     raise ValueError("Invalid derived source")

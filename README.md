@@ -50,7 +50,7 @@ NDTiff is needed. The watcher and EDS workflows are unchanged.
 Only full-resolution RGB output, isotropic calibration, no rotation/flip, and
 no feathering are supported for JPEG v1. Explicitly pass scale 1 (the legacy
 CLI default remains 0.5). Grayscale acquisition tiles expand to RGB, preserving
-colored annotations in derived Z5. Disk composition remains the default:
+colored annotations in the derived best-focus layer. Disk composition remains the default:
 allow 3 bytes per canvas pixel for scratch, plus space for BigTIFFs, previews
 and DZI pyramids. Free scratch/destination space is reported; source images
 and intermediate BigTIFFs are retained.
@@ -70,8 +70,13 @@ offsets control placement; sorted PosIndex controls overlap overwrite order,
 independent of acquisition order or CSV order. No registration is performed.
 
 One-layer scans produce only `scan_Z0_rgb.dzi` and `scan_Z0_rgb_files/`.
-Six-layer scans produce Z0 through Z5 with common geometry. Z5 is a per-position
-best-focus composite selected by acquisition, not a sixth physical depth.
+For any odd physical layer count N > 1, scans produce physical Z0 through
+Z(N-1) and derived Z(N), all with common geometry. N is inferred from
+`physical_z_offsets_um`; offsets must be finite, symmetric around zero,
+equally spaced and strictly increasing. The single-layer offset is zero.
+The derived layer is a per-position best-focus composite selected by acquisition,
+not an additional physical depth. Equal scores prefer the layer nearest zero,
+then the lower physical layer index.
 Use the viewer's discrete Z mode. No viewer changes or publication are performed
 by this processor. To publish manually, copy the complete DZI pairs and the
 acquisition's `config.txt` into a unique viewer dataset directory.
@@ -89,8 +94,10 @@ Run the reader checks independently of libvips:
 python -m unittest discover -s tests -p test_jpeg_tile_dataset.py -v
 ```
 
-The test module's `make_fixture(path, layers=1)` creates a tiny 2-by-3 grid;
-`layers=6` creates physical Z0-Z4 and derived Z5. Fixtures use serpentine visits,
+The test module's `make_fixture(path, physical_layers=1)` creates a tiny 2-by-3
+grid. Tests cover 1, 3, 5, 7 and 9 physical layers (1, 4, 6, 8 and 10 exported
+layers), invalid offsets/layers/source metadata, and focus tie-breaking.
+Fixtures use serpentine visits,
 negative stage-Y increments, overlapping asymmetric tiles, and positive nominal
 viewer offsets. Tests create fixtures in temporary directories and remove them.
 With pyvips/libvips available, the same test module runs the disk stitcher and
@@ -99,5 +106,7 @@ Run all existing regression checks with `python -m unittest discover -s tests`.
 
 Contract clarification: v1 does not specify names for status/count fields.
 The reader checks optional top-level `row_count` and `exported_row_count`; grid
-completeness is always checked independently. Cross-repository acceptance still
-requires the acquisition application's actual single-layer and six-layer scans.
+completeness is always checked independently. Single-layer and five-physical-layer
+scans have been validated on the Leica microscope and existing Surface Viewer.
+The additional layer counts have synthetic regression coverage; actual acquisition
+acceptance should also be performed for these modes.

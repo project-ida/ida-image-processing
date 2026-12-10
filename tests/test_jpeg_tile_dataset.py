@@ -1,4 +1,4 @@
-﻿"""Small contract fixtures; no hardware images or large scans are committed."""
+"""Small contract fixtures; no hardware images or large scans are committed."""
 import hashlib
 import json
 import subprocess
@@ -14,24 +14,25 @@ from PIL import Image, ImageDraw
 from micro.jpeg_tile_dataset import JpegTileDataset, jpeg_manifest_metadata
 
 
-def make_fixture(root, layers=1):
+def make_fixture(root, physical_layers=1):
     root.mkdir(parents=True, exist_ok=True)
     rows = []
-    offsets = [0] if layers == 1 else [-1, -.5, 0, .5, 1]
+    layers = 1 if physical_layers == 1 else physical_layers + 1
+    offsets = [(z - physical_layers // 2) * .5 for z in range(physical_layers)]
     palette = ['#365ADB', '#36B6D9', '#39B86B', '#E6A323', '#D94A40']
     for sequence, pos in enumerate([0, 1, 2, 5, 4, 3]):
         row, col = divmod(pos, 3)
-        winner = pos % 5
+        winner = (pos + physical_layers - 1) % physical_layers
         for z in range(layers):
-            source = winner if z == 5 else z
+            source = winner if z == physical_layers else z
             offset = offsets[source]
             filename = f'tile_{pos}_{z}.jpg'
             im = Image.new('L', (64, 64), 30 + pos*25 + source*3)
             ImageDraw.Draw(im).rectangle((3, 3, 12, 12), fill=240)
-            if z == 5:
+            if z == physical_layers:
                 im = im.convert('RGB')
                 draw = ImageDraw.Draw(im)
-                draw.rectangle((16, 16, 44, 44), outline=palette[winner], width=4)
+                draw.rectangle((16, 16, 44, 44), outline=palette[winner % len(palette)], width=4)
                 draw.text((19, 24), f'Z{winner}', fill='white')
             im.save(root / filename, quality=100, subsampling=0)
             rows.append(dict(Index=pos*layers+z, PosIndex=pos, Z_layer=z,
@@ -41,12 +42,12 @@ def make_fixture(root, layers=1):
                 TileWidth_um=2.56, TileHeight_um=2.56, TileWidth_px=64, TileHeight_px=64,
                 PixelSizeX_um=.04, PixelSizeY_um=.04, File=filename,
                 FocusScore=100 if source == winner else 10+source, SourceZLayer=source,
-                Derived=int(z==5), Sequence=sequence, TargetX_um=1000+col*1.92,
+                Derived=int(z==physical_layers), Sequence=sequence, TargetX_um=1000+col*1.92,
                 TargetY_um=2000-row*1.92, TargetZ_um=100+offset))
     pd.DataFrame(rows).to_csv(root/'summary_table.csv', index=False)
     (root/'scan.json').write_text(json.dumps(dict(export_schema='ida-jpeg-tiles-v1',
         export_format='jpeg', status='complete', exported_z_layers=list(range(layers)),
-        physical_z_offsets_um=offsets, jpeg_quality=100, debug_labels=layers==6,
+        physical_z_offsets_um=offsets, jpeg_quality=100, debug_labels=physical_layers>1,
         row_count=len(rows))), encoding='utf-8')
     (root/'tiles.csv').write_text('Sequence\n', encoding='utf-8')
     (root/'config.txt').write_text('um_per_px=0.04\nscale=1\nrotation=0\nshift_x_px=0\nshift_y_px=0\ntotal_width_px=160\ntotal_height_px=112\n', encoding='utf-8')
@@ -67,16 +68,18 @@ class JpegContractTests(unittest.TestCase):
         fn(df)
         df.to_csv(path, index=False)
 
-    def test_single_and_six_layers(self):
-        for layers in (1, 6):
-            make_fixture(self.root, layers)
+    def test_supported_layer_counts(self):
+        for physical_layers in (1, 3, 5, 7, 9):
+            layers = 1 if physical_layers == 1 else physical_layers + 1
+            make_fixture(self.root, physical_layers)
             ds = JpegTileDataset(self.root)
             self.assertEqual(len(ds.paths), layers*6)
             ds.validate_config(160, 112)
             self.assertEqual(ds.read_image(position=0, z=0).dtype, np.uint8)
             self.assertFalse(ds.has_image(position=0, z=0, time=1))
-            if layers == 6:
-                self.assertEqual(ds.read_image(position=0, z=5).shape, (64,64,3))
+            self.assertEqual(ds.layers, list(range(layers)))
+            if physical_layers > 1:
+                self.assertEqual(ds.read_image(position=0, z=physical_layers).shape, (64,64,3))
 
     def test_invalid_manifests(self):
         changes = [
@@ -96,6 +99,80 @@ class JpegContractTests(unittest.TestCase):
                 self.edit(change)
                 with self.assertRaises(ValueError):
                     JpegTileDataset(self.root)
+
+    def metadata(self, **changes):
+        path = self.root/'scan.json'
+        metadata = json.loads(path.read_text())
+        metadata.update(changes)
+        path.write_text(json.dumps(metadata))
+
+    def test_invalid_offsets(self):
+        for offsets in (None, [], [0, 1], [1], [-1, 0, float('nan')],
+                        [-1, 0, float('inf')], [0, 0, 0], [1, 0, -1],
+                        [-1, 0, 2], [-2, -.5, 0, .5, 2], [-1, .1, 1],
+                        ['-1', 0, 1], [False], [[0]]):
+            with self.subTest(offsets=offsets):
+                self.metadata(physical_z_offsets_um=offsets)
+                with self.assertRaisesRegex(ValueError, 'offsets'):
+                    JpegTileDataset(self.root)
+
+    def test_exported_indices_and_missing_layers(self):
+        for n in (1, 3, 5, 7, 9):
+            count = 1 if n == 1 else n + 1
+            for declared in (list(range(count - 1)), list(range(count + 1)),
+                             list(range(count - 1)) + [count], [0.0], [False]):
+                with self.subTest(n=n, declared=declared):
+                    make_fixture(self.root, n)
+                    self.metadata(exported_z_layers=declared)
+                    with self.assertRaisesRegex(ValueError, 'exported_z_layers'):
+                        JpegTileDataset(self.root)
+            for missing in range(count):
+                with self.subTest(n=n, missing=missing):
+                    make_fixture(self.root, n)
+                    self.edit(lambda d: d.drop(index=missing, inplace=True))
+                    with self.assertRaisesRegex(ValueError, 'missing layer'):
+                        JpegTileDataset(self.root)
+            make_fixture(self.root, n)
+            self.edit(lambda d: d.loc.__setitem__((count-1, 'Z_layer'), count))
+            with self.assertRaisesRegex(ValueError, 'Layer declaration'):
+                JpegTileDataset(self.root)
+
+    def set_source(self, df, n, source):
+        cols = 'Z_offset_um Z_base_um Z_um Z_rel_um X_um Y_um TargetX_um TargetY_um TargetZ_um FocusScore'.split()
+        df.loc[n, cols] = df.loc[source, cols]
+        df.loc[n, 'SourceZLayer'] = source
+
+    def test_derived_metadata_and_tie_breaking(self):
+        for n in (3, 5, 7, 9):
+            for field, value in [('Derived', 0), ('SourceZLayer', n),
+                                 ('FocusScore', -1), ('X_um', -1),
+                                 ('TargetZ_um', -1)]:
+                with self.subTest(n=n, field=field):
+                    make_fixture(self.root, n)
+                    self.edit(lambda d: d.loc.__setitem__((n, field), value))
+                    with self.assertRaises(ValueError):
+                        JpegTileDataset(self.root)
+            # Copying a valid but lower-scoring source must still fail.
+            make_fixture(self.root, n)
+            self.edit(lambda d: self.set_source(d, n, 0))
+            with self.assertRaisesRegex(ValueError, 'best-focus winner'):
+                JpegTileDataset(self.root)
+            for tied, winner in [(list(range(n)), n//2), ([n//2-1, n//2+1], n//2-1)]:
+                make_fixture(self.root, n)
+                def tie(df):
+                    df.loc[:n-1, 'FocusScore'] = 1
+                    df.loc[tied, 'FocusScore'] = 100
+                    self.set_source(df, n, winner)
+                self.edit(tie)
+                JpegTileDataset(self.root)
+                loser = next(z for z in tied if z != winner)
+                self.edit(lambda d: self.set_source(d, n, loser))
+                with self.assertRaisesRegex(ValueError, 'best-focus winner'):
+                    JpegTileDataset(self.root)
+
+    def test_legacy_detection(self):
+        (self.root/'scan.json').unlink()
+        self.assertIsNone(jpeg_manifest_metadata(self.root, pd.DataFrame({'Index': [0]})))
 
     def test_bad_images(self):
         for data in (b'broken', None):
@@ -120,8 +197,8 @@ class JpegContractTests(unittest.TestCase):
             jpeg_manifest_metadata(self.root, pd.read_csv(self.root/'summary_table.csv'))
 
     def test_layer_geometry_and_source(self):
-        for field, value in [('X_rel_um', .1), ('SourceZLayer', 4), ('Z_um', 999), ('FocusScore', -1)]:
-            make_fixture(self.root, 6)
+        for field, value in [('X_rel_um', .1), ('SourceZLayer', 0), ('Z_um', 999), ('FocusScore', -1)]:
+            make_fixture(self.root, 5)
             self.edit(lambda d: d.loc.__setitem__((5,field), value))
             with self.assertRaises(ValueError):
                 JpegTileDataset(self.root)
@@ -176,8 +253,9 @@ class JpegPipelineTests(unittest.TestCase):
     def test_disk_pipeline(self):
         repo = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as temp:
-            for layers in (1,6):
-                root = make_fixture(Path(temp)/f'scan_{layers}',layers)
+            for physical_layers in (1,3,5,7,9):
+                layers = 1 if physical_layers == 1 else physical_layers + 1
+                root = make_fixture(Path(temp)/f'scan_{physical_layers}',physical_layers)
                 originals = {p: hashlib.sha256(p.read_bytes()).digest() for p in root.glob('*.jpg')}
                 subprocess.run([sys.executable, str(repo/'micro/stitch_ndtiff.py'), str(root),
                     '--channel','rgb','--scale','1.0','--feather-px','0','--stitch-backend','disk'], check=True)

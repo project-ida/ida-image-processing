@@ -27,7 +27,7 @@ def jpeg_manifest_metadata(root, df):
 class JpegTileDataset:
     strict_reads = True
 
-    def __init__(self, root, df=None, metadata=None):
+    def __init__(self, root, df=None, metadata=None, *, allow_missing_focus_scores=False):
         self.root = Path(root).resolve()
         self.df = pd.read_csv(self.root / "summary_table.csv") if df is None else df.copy()
         metadata = jpeg_manifest_metadata(self.root, self.df) if metadata is None else metadata
@@ -63,8 +63,14 @@ class JpegTileDataset:
             raise ValueError(f"Empty JPEG manifest or missing columns: {sorted(missing)}")
         for col in set(COLUMNS) - {"Label", "File"}:
             df[col] = pd.to_numeric(df[col], errors="raise")
-            if not np.isfinite(df[col]).all():
+            valid = np.isfinite(df[col])
+            if col == "FocusScore" and allow_missing_focus_scores:
+                valid |= df[col].isna()
+            if not valid.all():
                 raise ValueError(f"Non-finite {col}")
+        self.missing_focus_scores = int(df.FocusScore.isna().sum())
+        self.unvalidated_best_focus_selections = 0
+        self.skipped_source_score_comparisons = 0
         for col in "Index PosIndex Z_layer GridRow GridCol TileWidth_px TileHeight_px SourceZLayer Derived Sequence".split():
             if ((df[col] < 0) | (df[col] != np.floor(df[col]))).any():
                 raise ValueError(f"{col} must contain nonnegative integers")
@@ -111,8 +117,14 @@ class JpegTileDataset:
                 if derived.Derived != 1 or source.empty:
                     raise ValueError("Invalid derived source")
                 copy_cols = "Z_offset_um Z_base_um Z_um Z_rel_um X_um Y_um TargetX_um TargetY_um TargetZ_um FocusScore".split()
+                if pd.isna(derived.FocusScore) or pd.isna(source.iloc[0].FocusScore):
+                    copy_cols.remove("FocusScore")
+                    self.skipped_source_score_comparisons += 1
                 if not np.allclose(derived[copy_cols].to_numpy(dtype=float), source.iloc[0][copy_cols].to_numpy(dtype=float), rtol=1e-9, atol=1e-8):
                     raise ValueError("Derived metadata differs from its source")
+                if physical.FocusScore.isna().any():
+                    self.unvalidated_best_focus_selections += 1
+                    continue
                 winner = physical.assign(distance=physical.Z_offset_um.abs()).sort_values(["FocusScore", "distance", "Z_layer"], ascending=[False, True, True]).iloc[0]
                 if derived.SourceZLayer != winner.Z_layer:
                     raise ValueError("Derived source is not the best-focus winner")
@@ -130,6 +142,13 @@ class JpegTileDataset:
             self.paths[(int(row.PosIndex), int(row.Z_layer))] = path
             # Full decode once in preflight, retaining only one tile at a time.
             self._read(path)
+        if self.missing_focus_scores:
+            print("[WARNING: JPEG RECOVERY] Original focus scores are missing: "
+                  f"{self.missing_focus_scores} of {len(df)} FocusScore values unavailable; "
+                  f"{self.unvalidated_best_focus_selections} best-focus selections could not be "
+                  "independently validated; "
+                  f"{self.skipped_source_score_comparisons} derived/source score comparisons skipped. "
+                  "Using the already exported images; no replacement scores were fabricated.")
 
     def _path(self, value):
         if not isinstance(value, str) or not value or not value.isascii() or "\\" in value or ":" in value:

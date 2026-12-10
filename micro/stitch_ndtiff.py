@@ -478,6 +478,8 @@ def main():
     ap.add_argument("--px_x_um", type=float, default=None, help="Override pixel size along X in µm/px")
     ap.add_argument("--px_y_um", type=float, default=None, help="Override pixel size along Y in µm/px")
 
+    ap.add_argument("--allow-missing-focus-scores", action="store_true",
+                    help="JPEG recovery only: allow missing FocusScore values and warn about unverifiable best-focus selections")
     args = ap.parse_args()
 
     os.environ["VIPS_CONCURRENCY"] = str(args.vips_workers)
@@ -503,7 +505,8 @@ def main():
         if (args.scale != 1.0 or args.flip_x or args.rotate != 0 or args.feather_px != 0
                 or args.channel != "rgb" or args.px_x_um is not None or args.px_y_um is not None):
             raise ValueError("JPEG v1 requires --scale 1.0 --channel rgb, no flip, rotation, feather or calibration overrides")
-        ds = JpegTileDataset(ndpath, df, jpeg_metadata)
+        ds = JpegTileDataset(ndpath, df, jpeg_metadata,
+                             allow_missing_focus_scores=args.allow_missing_focus_scores)
         df = ds.df.sort_values(["PosIndex", "Z_layer"])
         images, summary = None, {"Slices": len(ds.layers)}
         # Refuse partial reuse; every layer in a run must come from the same input.

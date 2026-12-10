@@ -1,5 +1,7 @@
 """Small contract fixtures; no hardware images or large scans are committed."""
 import hashlib
+import contextlib
+import io
 import json
 import subprocess
 import sys
@@ -174,6 +176,98 @@ class JpegContractTests(unittest.TestCase):
         (self.root/'scan.json').unlink()
         self.assertIsNone(jpeg_manifest_metadata(self.root, pd.DataFrame({'Index': [0]})))
 
+    def recovered_fixture(self, n=7):
+        make_fixture(self.root, n)
+        self.edit(lambda d: d.__setitem__('FocusScore', np.nan))
+
+    def test_recovery_requires_opt_in(self):
+        self.recovered_fixture()
+        before = (self.root/'summary_table.csv').read_bytes()
+        derived = (self.root/'tile_0_7.jpg').read_bytes()
+        with self.assertRaisesRegex(ValueError, 'Non-finite FocusScore'):
+            JpegTileDataset(self.root)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            ds = JpegTileDataset(self.root, allow_missing_focus_scores=True)
+        self.assertEqual(ds.missing_focus_scores, 48)
+        self.assertEqual(ds.unvalidated_best_focus_selections, 6)
+        self.assertEqual(ds.skipped_source_score_comparisons, 6)
+        self.assertTrue(ds.df.FocusScore.isna().all())
+        self.assertIn('WARNING: JPEG RECOVERY', output.getvalue())
+        self.assertIn('48 of 48', output.getvalue())
+        self.assertIn('6 best-focus selections', output.getvalue())
+        self.assertEqual(ds.read_image(position=0, z=7).shape, (64,64,3))
+        self.assertEqual((self.root/'summary_table.csv').read_bytes(), before)
+        self.assertEqual((self.root/'tile_0_7.jpg').read_bytes(), derived)
+
+    def test_recovery_retains_other_validation(self):
+        mutations = [
+            lambda d: d.loc.__setitem__((7, 'X_um'), -1),
+            lambda d: d.loc.__setitem__((7, 'TargetZ_um'), -1),
+            lambda d: d.loc.__setitem__((7, 'SourceZLayer'), 7),
+            lambda d: d.loc.__setitem__((7, 'Derived'), 0),
+            lambda d: d.loc.__setitem__((0, 'PixelSizeX_um'), 0),
+            lambda d: d.loc.__setitem__((0, 'Sequence'), 99),
+            lambda d: d.drop(index=0, inplace=True),
+        ]
+        for mutation in mutations:
+            self.recovered_fixture()
+            self.edit(mutation)
+            with self.assertRaises(ValueError):
+                JpegTileDataset(self.root, allow_missing_focus_scores=True)
+        self.recovered_fixture()
+        (self.root/'tile_0_0.jpg').unlink()
+        with self.assertRaisesRegex(ValueError, 'Missing JPEG'):
+            JpegTileDataset(self.root, allow_missing_focus_scores=True)
+        self.recovered_fixture()
+        self.metadata(status='running')
+        with self.assertRaisesRegex(ValueError, 'complete'):
+            JpegTileDataset(self.root, allow_missing_focus_scores=True)
+
+    def test_partial_score_recovery(self):
+        # Derived-only missing scores do not disable physical winner validation.
+        for missing, skipped_winners in [(7, 0), (6, 1), (0, 1)]:
+            make_fixture(self.root, 7)
+            self.edit(lambda d: d.loc.__setitem__((missing, 'FocusScore'), np.nan))
+            with contextlib.redirect_stdout(io.StringIO()):
+                ds = JpegTileDataset(self.root, allow_missing_focus_scores=True)
+            self.assertEqual(ds.unvalidated_best_focus_selections, skipped_winners)
+            self.assertEqual(ds.skipped_source_score_comparisons, int(missing in (6, 7)))
+        make_fixture(self.root, 7)
+        def wrong_winner(df):
+            self.set_source(df, 7, 0)
+            df.loc[7, 'FocusScore'] = np.nan
+        self.edit(wrong_winner)
+        with self.assertRaisesRegex(ValueError, 'best-focus winner'):
+            JpegTileDataset(self.root, allow_missing_focus_scores=True)
+        # Missing another physical score must not disable comparison of known scores.
+        make_fixture(self.root, 7)
+        self.edit(lambda d: d.loc.__setitem__((0, 'FocusScore'), np.nan))
+        self.edit(lambda d: d.loc.__setitem__((7, 'FocusScore'), -1))
+        with self.assertRaisesRegex(ValueError, 'metadata differs'):
+            JpegTileDataset(self.root, allow_missing_focus_scores=True)
+
+    def test_recovery_does_not_accept_invalid_scores(self):
+        for value in (float('inf'), float('-inf'), 'invalid'):
+            df = pd.read_csv(self.root/'summary_table.csv')
+            df['FocusScore'] = value
+            with self.assertRaises(ValueError):
+                JpegTileDataset(self.root, df=df, allow_missing_focus_scores=True)
+
+    def test_recovery_with_all_supported_counts(self):
+        for n in (1, 3, 5, 7, 9):
+            make_fixture(self.root, n)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                strict = JpegTileDataset(self.root)
+                recovery = JpegTileDataset(self.root, allow_missing_focus_scores=True)
+            pd.testing.assert_frame_equal(strict.df, recovery.df)
+            self.assertEqual(output.getvalue(), '')
+            self.recovered_fixture(n)
+            with contextlib.redirect_stdout(io.StringIO()):
+                recovery = JpegTileDataset(self.root, allow_missing_focus_scores=True)
+            self.assertEqual(recovery.unvalidated_best_focus_selections, 0 if n == 1 else 6)
+
     def test_bad_images(self):
         for data in (b'broken', None):
             make_fixture(self.root)
@@ -253,17 +347,23 @@ class JpegPipelineTests(unittest.TestCase):
     def test_disk_pipeline(self):
         repo = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as temp:
-            for physical_layers in (1,3,5,7,9):
+            for physical_layers, recovery in ((1,False), (3,False), (5,False),
+                                               (7,False), (9,False), (7,True)):
                 layers = 1 if physical_layers == 1 else physical_layers + 1
-                root = make_fixture(Path(temp)/f'scan_{physical_layers}',physical_layers)
+                root = make_fixture(Path(temp)/f'scan_{physical_layers}_{recovery}',physical_layers)
+                if recovery:
+                    manifest = pd.read_csv(root/'summary_table.csv')
+                    manifest['FocusScore'] = np.nan
+                    manifest.to_csv(root/'summary_table.csv', index=False)
                 originals = {p: hashlib.sha256(p.read_bytes()).digest() for p in root.glob('*.jpg')}
                 subprocess.run([sys.executable, str(repo/'micro/stitch_ndtiff.py'), str(root),
-                    '--channel','rgb','--scale','1.0','--feather-px','0','--stitch-backend','disk'], check=True)
+                    '--channel','rgb','--scale','1.0','--feather-px','0','--stitch-backend','disk']
+                    + (['--allow-missing-focus-scores'] if recovery else []), check=True)
                 subprocess.run([sys.executable,str(repo/'dzi_from_bigtiff.py'),str(root/'stitched'),
                     '--suffix','jpg','--jpeg-q','100','--norm','fixed','--lo','0','--hi','255',
                     '--full-color','--no-split-channels'], check=True)
                 self.assertEqual(len(list((root/'stitched').glob('*.dzi'))),layers)
-                ds = JpegTileDataset(root)
+                ds = JpegTileDataset(root, allow_missing_focus_scores=recovery)
                 for z in range(layers):
                     image = pyvips.Image.tiffload(str(root/'stitched'/f'{root.name}_Z{z}.tif'))
                     self.assertEqual((image.width,image.height),(160,112))

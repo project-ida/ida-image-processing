@@ -60,6 +60,16 @@ python micro/stitch_ndtiff.py /path/to/scan --channel rgb --scale 1.0 --feather-
 python dzi_from_bigtiff.py /path/to/scan/stitched --suffix jpg --jpeg-q 100 --norm fixed --lo 0 --hi 255 --full-color --no-split-channels
 ```
 
+For a reconstructed JPEG manifest whose original focus scores were lost, explicitly
+add `--allow-missing-focus-scores` to the stitching command. This permits blank/NaN
+`FocusScore` entries only; infinity and invalid text still fail. A prominent warning
+reports missing scores, skipped derived/source score comparisons, and XY best-focus
+selections that could not be independently validated. Known scores are still checked.
+The existing derived JPEGs are used without recalculating focus or fabricating scores.
+All other validation, including complete acquisition status, source coordinates and
+JPEG integrity, remains required. The flag does not reconstruct the CSV or change
+NDTiff processing; strict score validation remains the default.
+
 Use a fresh `--out-dir` for reruns and pass that directory to the DZI command.
 `--overwrite` permits replacing existing TIFF layers only when no DZI artifacts
 or stale extra TIFF layers are present. The processor checks config calibration

@@ -60,6 +60,8 @@ class PyramidProcessingTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.native = None
+        import gc
+        gc.collect()  # Release libvips handles before Windows removes the fixtures.
         cls.workspace.cleanup()
 
     def setUp(self):

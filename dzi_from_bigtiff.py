@@ -573,7 +573,9 @@ def main():
                 wrote_any = True
 
         # guaranteed grayscale fallback (or if nothing else wrote)
-        if not wrote_any:
+        selected_output = ((args.full_color and img8.bands >= 3)
+                           or (args.split_channels and (img8.bands == 1 or img8.bands >= 3)))
+        if not wrote_any and not selected_output:
             outbase_gray = str(out_dir / f"{stem}_Gray")
             if args.skip_if_exists and Path(outbase_gray + ".dzi").exists():
                 print(f"    [skip] {Path(outbase_gray + '.dzi').name} exists")

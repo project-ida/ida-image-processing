@@ -379,6 +379,7 @@ def main():
             print(f"{len(errors)} error(s) occurred:", file=sys.stderr)
             for m in errors:
                 print(" - " + m, file=sys.stderr)
+            raise SystemExit(1)
 
 if __name__ == "__main__":
     # On Linux/macOS make executable: chmod +x move_dzi.py

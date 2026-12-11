@@ -57,6 +57,13 @@ def main():
     with open(csv_path, newline="", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
 
+    scan_path = os.path.join(folder, "scan.json")
+    if rows and "File" in rows[0] and os.path.exists(scan_path):
+        with open(scan_path, encoding="utf-8-sig") as f:
+            metadata = json.load(f)
+        if metadata.get("export_schema") == "ida-jpeg-tiles-v1":
+            rows = list({row["PosIndex"]: row for row in rows}.values())
+
     canvas_width_um = max(
         float(row["X_rel_um"]) + float(row["TileWidth_um"])
         for row in rows

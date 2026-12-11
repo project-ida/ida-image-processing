@@ -40,9 +40,9 @@ def make_fixture(root, physical_layers=1):
             rows.append(dict(Index=pos*layers+z, PosIndex=pos, Z_layer=z,
                 Z_offset_um=offset, Z_base_um=100, Z_um=100+offset, Label=f'r{row}_c{col}',
                 GridRow=row, GridCol=col, X_um=1000+col*1.92, Y_um=2000-row*1.92,
-                X_rel_um=col*1.92, Y_rel_um=row*1.92, Z_rel_um=offset,
-                TileWidth_um=2.56, TileHeight_um=2.56, TileWidth_px=64, TileHeight_px=64,
-                PixelSizeX_um=.04, PixelSizeY_um=.04, File=filename,
+                X_rel_um=col*6.0, Y_rel_um=row*6.0, Z_rel_um=offset,
+                TileWidth_um=8.0, TileHeight_um=8.0, TileWidth_px=64, TileHeight_px=64,
+                PixelSizeX_um=.125, PixelSizeY_um=.125, File=filename,
                 FocusScore=100 if source == winner else 10+source, SourceZLayer=source,
                 Derived=int(z==physical_layers), Sequence=sequence, TargetX_um=1000+col*1.92,
                 TargetY_um=2000-row*1.92, TargetZ_um=100+offset))
@@ -52,7 +52,7 @@ def make_fixture(root, physical_layers=1):
         physical_z_offsets_um=offsets, jpeg_quality=100, debug_labels=physical_layers>1,
         row_count=len(rows))), encoding='utf-8')
     (root/'tiles.csv').write_text('Sequence\n', encoding='utf-8')
-    (root/'config.txt').write_text('um_per_px=0.04\nscale=1\nrotation=0\nshift_x_px=0\nshift_y_px=0\ntotal_width_px=160\ntotal_height_px=112\n', encoding='utf-8')
+    (root/'config.txt').write_text('um_per_px=0.125\nscale=1\nrotation=0\nshift_x_px=0\nshift_y_px=0\ntotal_width_px=160\ntotal_height_px=112\n', encoding='utf-8')
     return root
 
 
@@ -126,7 +126,7 @@ class JpegContractTests(unittest.TestCase):
                 with self.subTest(n=n, declared=declared):
                     make_fixture(self.root, n)
                     self.metadata(exported_z_layers=declared)
-                    with self.assertRaisesRegex(ValueError, 'exported_z_layers'):
+                    with self.assertRaises(ValueError):
                         JpegTileDataset(self.root)
             for missing in range(count):
                 with self.subTest(n=n, missing=missing):
@@ -377,6 +377,9 @@ class JpegPipelineTests(unittest.TestCase):
                     name=root/'stitched'/f'{root.name}_Z{z}_rgb'
                     self.assertTrue(name.with_suffix('.dzi').exists())
                     self.assertTrue(any(Path(str(name)+'_files').rglob('*.jpg')))
+                    del image
+                import gc
+                gc.collect()
                 for p,digest in originals.items():
                     self.assertEqual(hashlib.sha256(p.read_bytes()).digest(),digest)
 

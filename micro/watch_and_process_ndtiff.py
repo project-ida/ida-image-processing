@@ -9,8 +9,17 @@ import re
 from pathlib import Path
 from datetime import datetime
 from typing import Iterable, Optional
-from ndstorage import Dataset
+import json
+import math
+import shutil
+import uuid
+import xml.etree.ElementTree as ET
+try:
+    from .jpeg_tile_dataset import JpegTileDataset, SCHEMA
+except ImportError:
+    from jpeg_tile_dataset import JpegTileDataset, SCHEMA
 import traceback
+import signal
 
 # ---------- fixed config ----------
 POLL_SECONDS   = 60                      # check once per minute
@@ -31,6 +40,13 @@ CHANNEL: str
 MASTER_LOG_PATH: Path
 DZI_DEST: Optional[Path]
 DRY_RUN: bool = False   # global dry-run flag
+STOP_REQUESTED = False
+
+
+def request_stop(signum, frame):
+    global STOP_REQUESTED
+    STOP_REQUESTED = True
+    log_master("Shutdown requested; finishing the active dataset before exiting.")
 
 
 def ts() -> str:
@@ -42,7 +58,8 @@ def log_master(msg: str) -> None:
     print(line, end="")
     if WRITE_MASTER_LOG:
         try:
-            MASTER_LOG_PATH.open("a", encoding="utf-8").write(line)
+            with MASTER_LOG_PATH.open("a", encoding="utf-8") as output:
+                output.write(line)
         except Exception:
             pass
 
@@ -57,12 +74,14 @@ def log_ds(ds_dir: Path, msg: str, dry_run: bool = False) -> None:
     line = f"[{ts()}][{ds_dir.name}] {msg}\n"
     print(line, end="")
     try:
-        (ds_dir / log_filename).open("a", encoding="utf-8").write(line)
+        with (ds_dir / log_filename).open("a", encoding="utf-8") as output:
+            output.write(line)
     except Exception:
         pass
     if WRITE_MASTER_LOG:
         try:
-            MASTER_LOG_PATH.open("a", encoding="utf-8").write(line)
+            with MASTER_LOG_PATH.open("a", encoding="utf-8") as output:
+                output.write(line)
         except Exception:
             pass
 
@@ -395,6 +414,180 @@ def run_processing(
     return True
 
 
+# JPEG jobs use explicit state, independent of legacy log/trigger semantics.
+JPEG_STATE = ".jpeg-auto-state.json"
+JPEG_EXCLUDED = {"stitched", "overlays", "archive", "archives", "pyramids", "tmp", "temp", "temporary", "processing"}
+
+
+def list_jpeg_datasets(inbox):
+    if not inbox.exists():
+        return
+    for root, dirs, files in os.walk(inbox, followlinks=False):
+        dirs[:] = [d for d in dirs if not d.startswith((".", "_")) and d.lower() not in JPEG_EXCLUDED
+                   and not d.endswith("_files") and not (Path(root)/d).is_symlink()]
+        if "scan.json" in files and not Path(root).name.startswith((".", "_")):
+            dirs[:] = []  # Never descend into an acquisition's generated content.
+            yield Path(root).resolve()
+
+
+def source_snapshot(ds):
+    paths = set(ds.paths.values()) | {ds.root/name for name in
+                                    ("scan.json", "summary_table.csv", "config.txt")}
+    if (ds.root/"tiles.csv").exists():
+        paths.add(ds.root/"tiles.csv")
+    return tuple((str(p), p.stat().st_size, p.stat().st_mtime_ns) for p in sorted(paths))
+
+
+def jpeg_ready(folder, previous):
+    """Metadata/path validation only; full JPEG decoding belongs to processing."""
+    ds = JpegTileDataset(folder, validate_images=False)
+    ds.validate_config(*ds.canvas_size)
+    snapshot = source_snapshot(ds)
+    return ds, snapshot, snapshot == previous
+
+
+def validate_publication(folder, expected, dimensions, config, overlays=False):
+    """Require exactly the intended layers and every DZI tile before publication."""
+    actual = {p.name for p in folder.glob("*.dzi")}
+    if actual != set(expected):
+        raise ValueError(f"Unexpected DZI layer set: {actual}; expected {set(expected)}")
+    for name in expected:
+        descriptor = ET.parse(folder/name).getroot()
+        size = descriptor.find("{*}Size")
+        width, height = int(size.attrib["Width"]), int(size.attrib["Height"])
+        if (width, height) != tuple(dimensions):
+            raise ValueError(f"Inconsistent DZI dimensions: {name}")
+        tile_size = int(descriptor.attrib["TileSize"])
+        if tile_size <= 0 or descriptor.attrib["Format"] != "jpg":
+            raise ValueError(f"Invalid DZI tile format: {name}")
+        pyramid = folder/(Path(name).stem + "_files")
+        top = math.ceil(math.log2(max(width, height)))
+        for level in range(top + 1):
+            factor = 2 ** (top-level)
+            cols = math.ceil(math.ceil(width/factor)/tile_size)
+            rows = math.ceil(math.ceil(height/factor)/tile_size)
+            for x in range(cols):
+                for y in range(rows):
+                    tile = pyramid/str(level)/f"{x}_{y}.jpg"
+                    if not tile.is_file() or tile.stat().st_size == 0:
+                        raise ValueError(f"Missing/empty pyramid tile: {tile}")
+    if overlays:
+        if (folder/"config.txt").read_bytes() != config:
+            raise ValueError("Published config.txt differs from acquisition")
+        for name in ("metric-grid.json", "stitching-grid.json"):
+            data = json.loads((folder/"overlays"/name).read_text(encoding="utf-8"))
+            if not isinstance(data.get("items"), list):
+                raise ValueError(f"Invalid overlay: {name}")
+
+
+def write_jpeg_state(folder, state):
+    temp = folder/(JPEG_STATE + ".tmp")
+    temp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    temp.replace(folder/JPEG_STATE)
+
+
+def run_jpeg_processing(folder, script_dir, destination, dry_run=False):
+    folder, script_dir = folder.resolve(), script_dir.resolve()
+    if destination is None:
+        raise ValueError("JPEG automatic processing requires --dzi-destination")
+    destination = destination.resolve()
+    final = destination/folder.name
+    token = uuid.uuid4().hex
+    attempt = folder/".jpeg-attempts"/token
+    stitched = attempt/"stitched"
+    # A sibling staging root keeps partial datasets outside the viewer's data tree.
+    stage = destination.parent/("." + destination.name + "-jpeg-staging")/token
+    commands = [
+        [sys.executable, str(script_dir/"stitch_ndtiff.py"), str(folder),
+         "--out-dir", str(stitched), "--channel", "auto", "--scale", "1.0",
+         "--feather-px", "0", "--stitch-backend", "disk"],
+        [sys.executable, str(script_dir.parent/"dzi_from_bigtiff.py"), str(stitched),
+         "--suffix", "jpg", "--jpeg-q", "100", "--norm", "fixed", "--lo", "0", "--hi", "255",
+         "--full-color", "--no-split-channels"],
+        [sys.executable, str(script_dir.parent/"create_metric_grid.py"), str(folder)],
+        [sys.executable, str(script_dir.parent/"create_stitching_grid.py"), str(folder), "--scale", "1.0"],
+        [sys.executable, str(script_dir.parent/"move_dzi.py"), "--dzi-origin", str(stitched),
+         "--dzi-destination", str(stage), "--folder-name-override", folder.name],
+    ]
+    if dry_run:
+        for command in commands:
+            log_ds(folder, "Would run: " + " ".join(command), dry_run=True)
+        return True
+    state = dict(status="running", attempt=str(attempt), staging=str(stage), destination=str(final))
+    # Exclusive claim also prevents two watchers from starting the same JPEG job.
+    try:
+        with (folder/JPEG_STATE).open("x", encoding="utf-8") as out:
+            json.dump(state, out)
+    except FileExistsError:
+        return False
+    try:
+        if final.exists():
+            raise FileExistsError(f"Refusing to overwrite existing viewer dataset: {final}")
+        ds = JpegTileDataset(folder, validate_images=False)  # strict scores; never recovery
+        before = source_snapshot(ds)
+        ds.validate_image_headers()  # Full decoding remains in the stitcher's preflight.
+        ds.validate_config(*ds.canvas_size)
+        if source_snapshot(ds) != before:
+            raise ValueError("Source files changed during preflight")
+        expected = [f"{folder.name}_Z{z}_{'rgb' if ds.layer_channel(z) == 'rgb' else 'Gray'}.dzi"
+                    for z in ds.layers]
+        config = (folder/"config.txt").read_bytes()
+        log_ds(folder, "Dataset metadata/headers validated. Processing started. " + ", ".join(
+            f"Z{z}={ds.layer_channel(z)} UInt8" for z in ds.layers))
+        attempt.mkdir(parents=True)
+        for index, command in enumerate(commands):
+            if index == 4:
+                if source_snapshot(ds) != before:
+                    raise ValueError("Source files changed during processing")
+                validate_publication(stitched, expected, ds.canvas_size, config)
+                shutil.copy2(folder/"config.txt", attempt/"config.txt")
+                shutil.copytree(folder/"overlays", attempt/"overlays")
+                for name in ("metric-grid.json", "stitching-grid.json"):
+                    json.loads((attempt/"overlays"/name).read_text(encoding="utf-8"))
+            log_ds(folder, f"Step {index+1}/5: " + " ".join(command))
+            with (folder/LOG_NAME).open("a", encoding="utf-8") as output:
+                subprocess.run(command, check=True, stdout=output, stderr=subprocess.STDOUT)
+        staged = stage/folder.name
+        validate_publication(staged, expected, ds.canvas_size, config, overlays=True)
+        if source_snapshot(ds) != before:
+            raise ValueError("Source files changed before publication")
+        destination.mkdir(parents=True, exist_ok=True)
+        if final.exists():
+            raise FileExistsError(f"Viewer destination appeared during processing: {final}")
+        # Atomic on the intended single-filesystem deployment; no copy fallback.
+        staged.rename(final)
+        validate_publication(final, expected, ds.canvas_size, config, overlays=True)
+        state["status"] = "complete"
+        write_jpeg_state(folder, state)
+        log_ds(folder, f"Successfully deployed JPEG dataset to {final}")
+        return True
+    except Exception as error:
+        state.update(status="failed", error=str(error))
+        write_jpeg_state(folder, state)
+        log_ds(folder, f"JPEG processing failed: {error}. See {JPEG_STATE}; explicit retry required.")
+        return False
+
+
+def poll_jpeg_inbox(inbox, snapshots, script_dir, destination, dry_run=False):
+    for folder in list_jpeg_datasets(inbox):
+        if STOP_REQUESTED:
+            break
+        if (folder/JPEG_STATE).exists():
+            continue  # complete, failed, or interrupted: never loop on a failed job
+        if folder not in snapshots:
+            log_master(f"[{folder.name}] JPEG candidate discovered")
+        try:
+            ds, snapshot, stable = jpeg_ready(folder, snapshots.get(folder))
+            snapshots[folder] = snapshot
+            if not stable:
+                log_master(f"[{folder.name}] Waiting for transfer: source files must stabilize across two polls")
+                continue
+            run_jpeg_processing(folder, script_dir, destination, dry_run)
+        except Exception as error:
+            snapshots[folder] = None
+            log_master(f"[{folder.name}] Waiting for transfer/valid metadata: {error}")
+
+
 def parse_args():
     ap = argparse.ArgumentParser(
         description="Watch (recursively) for finished NDTiff datasets and process them."
@@ -417,8 +610,9 @@ def parse_args():
     )
     ap.add_argument(
         "--dry-run", action="store_true",
-        help="Preview only. Skips if any log (real or dry) exists and does not run subprocesses."
+        help="Preview commands only; legacy log skipping is unchanged; JPEG dry runs do not mark success."
     )
+    ap.add_argument("--jpeg-inbox", help="Opt-in inbox for completed ida-jpeg-tiles-v1 acquisitions")
     return ap.parse_args()
 
 
@@ -445,11 +639,19 @@ def main():
         f"default_scale={SCALE} channel={CHANNEL} dzi-destination={DZI_DEST}{mode}"
     )
 
-    while True:
+    jpeg_inbox = Path(args.jpeg_inbox).resolve() if args.jpeg_inbox else None
+    if jpeg_inbox is not None and DZI_DEST is None:
+        raise SystemExit("--jpeg-inbox requires --dzi-destination")
+    snapshots = {}
+    signal.signal(signal.SIGTERM, request_stop)
+    while not STOP_REQUESTED:
         try:
             for ds in list_candidate_datasets_recursive(BASE_DIR, dry_run=DRY_RUN):
+                if STOP_REQUESTED:
+                    break
                 # Try to open and verify finished; any failure → skip, we'll retry next minute
                 try:
+                    from ndstorage import Dataset
                     _ = Dataset(str(ds))
                 except Exception as e:
                     log_master(f"[{ds.name}] Dataset open failed ({e.__class__.__name__}: {e}); retry later.")
@@ -467,7 +669,10 @@ def main():
                 else:
                     log_ds(ds, "Processing failed. Delete this log to retry.", dry_run=DRY_RUN)
 
-            time.sleep(POLL_SECONDS)
+            if jpeg_inbox is not None and not STOP_REQUESTED:
+                poll_jpeg_inbox(jpeg_inbox, snapshots, script_dir, DZI_DEST, DRY_RUN)
+            if not STOP_REQUESTED:
+                time.sleep(POLL_SECONDS)
         except KeyboardInterrupt:
             print("Exiting on Ctrl+C")
             break

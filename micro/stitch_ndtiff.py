@@ -280,7 +280,11 @@ def load_tile_pos_z_safe(ds, pos_index: int, z_layer: int, single_band: bool, ba
                 a = a[..., :3]
             if single_band:
                 if a.shape[-1] >= 3:
-                    a = a[..., band_idx]  # -> (H,W)
+                    if band_idx is None:
+                        from PIL import Image
+                        a = np.array(Image.fromarray(a).convert("L"))
+                    else:
+                        a = a[..., band_idx]  # legacy r/g/b extraction
                 else:
                     return None
 
@@ -351,6 +355,10 @@ def save_stitched_layer(mosaic, tiff_path, prev_path, args, single_band, bgval, 
     save_im = scale_canvas_if_needed(save_im, SCALE, background=bg)
     save_im = rotate_canvas_if_needed(save_im, args.rotate, background=bg)
 
+    if getattr(args, "jpeg_expected_size", None) is not None:
+        if (save_im.width, save_im.height) != args.jpeg_expected_size:
+            raise ValueError("JPEG mosaic dimensions disagree with config.txt")
+        save_im = save_im.cast("uchar")
     save_im.tiffsave(
         str(tiff_path),
         tile=True,
@@ -438,14 +446,16 @@ def compose_disk_backed(ds, dfz, z, S, W, H, fmt, single_band, band_idx,
     # Preserve the old VIPS arithmetic/insert output format, which can be
     # floating point even when the input tiles are integers. The DZI generator
     # selects its contrast-normalisation algorithm based on that format.
-    bg = bgval if single_band else bg_rgb
-    probe = pyvips.Image.black(1, 1, bands=bands).cast(fmt).copy(interpretation=interpretation)
-    legacy_fmt = (probe + bg).insert(probe, 0, 0).format
+    output_fmt = fmt
+    if not getattr(ds, "strict_reads", False):
+        bg = bgval if single_band else bg_rgb
+        probe = pyvips.Image.black(1, 1, bands=bands).cast(fmt).copy(interpretation=interpretation)
+        output_fmt = (probe + bg).insert(probe, 0, 0).format
     mosaic = pyvips.Image.rawload(str(raw_path), W, H, bands,
                                  format=fmt, interpretation=interpretation)
-    if mosaic.format != legacy_fmt:
-        mosaic = mosaic.cast(legacy_fmt)
-    print(f"[info] Temporary canvas format: {fmt}; preserving legacy mosaic format: {legacy_fmt}")
+    if mosaic.format != output_fmt:
+        mosaic = mosaic.cast(output_fmt)
+    print(f"[info] Temporary canvas format: {fmt}; output mosaic format: {output_fmt}")
     return mosaic, bad_tiles
 
 
@@ -470,9 +480,9 @@ def main():
     # Channel selection: full RGB (default) or single r/g/b band (grayscale)
     ap.add_argument(
         "--channel",
-        choices=["rgb", "r", "g", "b"],
+        choices=["auto", "gray", "rgb", "r", "g", "b"],
         default="rgb",
-        help="Export full RGB (default) or a single channel (r/g/b) as 1-band grayscale",
+        help="RGB (default), luminance gray, JPEG per-layer auto, or legacy r/g/b extraction",
     )
     # NEW: optional pixel size overrides (µm/px)
     ap.add_argument("--px_x_um", type=float, default=None, help="Override pixel size along X in µm/px")
@@ -503,8 +513,8 @@ def main():
     jpeg_metadata = jpeg_manifest_metadata(ndpath, df)
     if jpeg_metadata is not None:
         if (args.scale != 1.0 or args.flip_x or args.rotate != 0 or args.feather_px != 0
-                or args.channel != "rgb" or args.px_x_um is not None or args.px_y_um is not None):
-            raise ValueError("JPEG v1 requires --scale 1.0 --channel rgb, no flip, rotation, feather or calibration overrides")
+                or args.px_x_um is not None or args.px_y_um is not None):
+            raise ValueError("JPEG v1 requires --scale 1.0, no flip, rotation, feather or calibration overrides")
         ds = JpegTileDataset(ndpath, df, jpeg_metadata,
                              allow_missing_focus_scores=args.allow_missing_focus_scores)
         df = ds.df.sort_values(["PosIndex", "Z_layer"])
@@ -517,8 +527,10 @@ def main():
             raise ValueError("Output contains DZI artifacts; choose a fresh output directory for a consistent rerun")
         if any(out_dir.glob(f"{base_name}_Z*.tif")) and not args.overwrite:
             raise ValueError("JPEG output exists; use a fresh output directory or --overwrite")
-        print("[info] JPEG RGB processing needs disk space for a 3-byte/pixel scratch canvas plus BigTIFFs and DZI tiles.")
+        print("[info] JPEG processing needs 1 byte/pixel (gray) or 3 bytes/pixel (RGB) scratch plus UInt8 BigTIFFs and DZI tiles.")
     else:
+        if args.channel == "auto":
+            raise ValueError("--channel auto is supported for JPEG datasets only")
         from ndstorage import Dataset
         df = must_have_columns(df)
         ds = Dataset(str(ndpath))
@@ -589,10 +601,6 @@ def main():
     except Exception:
         pass
 
-    # Early channel choice
-    single_band = args.channel != "rgb"
-    band_idx    = {"r": 0, "g": 1, "b": 2}.get(args.channel, None) if single_band else None
-
     # (Optional) space info
     try:
         tmp_dir = Path(os.environ.get("VIPS_TMPDIR") or os.environ.get("TMP") or os.environ.get("TEMP") or ".")
@@ -603,6 +611,10 @@ def main():
         pass
 
     for z in range(S):
+        channel = ds.layer_channel(z) if args.channel == "auto" else args.channel
+        single_band = channel != "rgb"
+        band_idx = {"r": 0, "g": 1, "b": 2}.get(channel)
+        print(f"[info] Z{z}: selected channel={channel}")
         dfz = df[df["Z_layer"] == z]
         if dfz.empty:
             print(f"[warn] no rows for Z={z}; skipping.")
@@ -730,6 +742,9 @@ def main():
             else:
                 mosaic = (pyvips.Image.black(W, H, bands=3).cast(fmt)
                           .copy(interpretation="srgb")) + bg_rgb
+
+            if jpeg_metadata is not None:
+                mosaic = mosaic.cast("uchar")
 
             for r in tqdm(dfz.itertuples(index=False), total=len(dfz), desc=f"Z{z} compose"):
                 pos = pos_index(r, S)

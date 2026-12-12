@@ -36,6 +36,8 @@ import shutil
 from pathlib import Path
 import sys
 import os
+from micro.viewer_metadata import (build_dataset_metadata, check_destination_identity,
+                                   check_output_dimensions, write_dataset_metadata)
 
 
 def find_files_folder(dzi_path: Path) -> Path | None:
@@ -211,6 +213,8 @@ def main():
     parser.add_argument("--dry-run", action="store_true",
                         help="Show what would be moved without making changes.")
 
+    parser.add_argument("--acquisition-dir", type=Path,
+                        help="Acquisition metadata folder (default: parent of --dzi-origin)")
     args = parser.parse_args()
 
     origin: Path = args.dzi_origin
@@ -219,11 +223,12 @@ def main():
     if not origin.exists() or not origin.is_dir():
         print(f"ERROR: --dzi-origin does not exist or is not a directory: {origin}", file=sys.stderr)
         sys.exit(2)
-
-    destination.mkdir(parents=True, exist_ok=True)
-
     # New: we may also move "overlays" and "aggregated-spectra" from the parent of the origin
     origin_parent = origin.parent
+    acquisition = (args.acquisition_dir or origin_parent).resolve()
+    metadata = build_dataset_metadata(acquisition, origin_parent / "config.txt")
+    if metadata is not None and args.folder_name_override is None:
+        args.folder_name_override = acquisition.name
     overlays_moved = False
     aggspec_moved = False
     config_moved = False
@@ -238,6 +243,19 @@ def main():
     moved_count = 0
     errors: list[str] = []
 
+    # Check all destinations before moving the first pair, even with --overwrite.
+    for dzi in dzi_list:
+        subfolder = compute_subfolder_name(dzi, args.use_grandparent_folder_name,
+                                          args.use_greatgrandparent_folder_name,
+                                          args.use_greatgreatgrandparent_folder_name,
+                                          args.folder_name_override)
+        if Path(subfolder).name != subfolder or subfolder in (".", ".."):
+            raise ValueError("Viewer dataset name must be a single folder name")
+        check_destination_identity(destination / subfolder, metadata)
+        if metadata is not None:
+            check_output_dimensions(dzi, origin_parent / "config.txt")
+
+    metadata_written = set()
     for dzi in dzi_list:
         try:
             files_dir = find_files_folder(dzi)
@@ -259,6 +277,8 @@ def main():
             files_target = target_dir / files_dir.name
 
             if args.dry_run:
+                if metadata is not None:
+                    print(f"[DRY-RUN] Would write dataset.json for scan_id={metadata['scan_id']} in {target_dir}")
                 print(f"[DRY-RUN] Would move:")
                 print(f"  DZI:    {dzi} -> {dzi_target}")
                 print(f"  FOLDER: {files_dir} -> {files_target}")
@@ -306,6 +326,10 @@ def main():
                 args.folder_name_override,
                 args.overwrite
             )
+
+            if target_dir not in metadata_written:
+                write_dataset_metadata(target_dir, metadata)
+                metadata_written.add(target_dir)
 
             print(f"Moved: {dzi.name} and '{files_dir.name}' -> {target_dir}")
             moved_count += 1

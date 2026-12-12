@@ -187,7 +187,7 @@ per-layer channel selection and failures. `.jpeg-auto-state.json` records runnin
 failed or complete status and attempt/staging/destination paths. A log alone is
 never success. Complete jobs survive restarts without reprocessing; failed or
 interrupted jobs do not automatically loop. `--dry-run` prints the commands and
-writes only the dry-run log, so later real processing remains eligible.
+does not modify the JPEG acquisition or publication folders, so later real processing remains eligible.
 
 For an explicit retry, first confirm no process is still handling that acquisition.
 Inspect its state and log and correct the cause, then remove **only** that dataset's
@@ -259,3 +259,50 @@ Reference checkouts, runtimes, logs and a real synthetic eight-layer publication
 are kept under the ignored `.venv-validation/` directory locally; none is required
 for normal deployment. The retained viewer test dataset is
 `.venv-validation/viewer-reference/data/mixed_gray_rgb`.
+
+
+## Sample and scan identity in published datasets
+
+Acquisitions with a nonempty `scan_id` in `scan.json` now publish a small
+`dataset.json` (schema 1). Both manual `move_dzi.py` deployment and the automatic
+JPEG watcher use the same extraction helper. No database access is needed.
+The acquisition `scan.json` stays in place and is not published: only the viewer
+fields are selected, excluding safety settings and connection information.
+
+The file carries the scan ID/label/time; sample ID/name; registration ID/revision;
+mount label; objective magnification from `settings.objective` (including turret
+labels such as `3-20x 0.5na`); physical layer count, spacing and declared derived
+layer; and native `plan.pixel_um` calibration. Spacing comes from
+`export.spacing_um`, or adjacent declared offsets when that field is unavailable.
+Region coverage uses only `scan_area.origin`, `actual_start_x_um`,
+`actual_start_y_um`, `actual_width_um` and `actual_height_um`. Incomplete/invalid
+region metadata becomes null. Missing optional values are null, and unregistered
+scans need no sample object. Nothing is inferred from acquisition folder names.
+Coverage coordinates do not imply registration between different mountings.
+Historical scans without `scan_id` continue to publish without a fabricated file.
+
+For a normal manual deployment:
+
+```bash
+python move_dzi.py --dzi-origin /path/to/ACQUISITION/stitched --dzi-destination /path/to/viewer/data
+```
+
+Identified scans default to the acquisition basename, keeping `data/NAME/` flat.
+Existing explicit folder-name options remain available. If outputs are in a
+separate directory, add `--acquisition-dir /path/to/ACQUISITION`; `config.txt` and
+overlays must still be beside the origin directory as in the existing mover.
+The automatic watcher passes this path for its isolated attempt directories and
+checks `dataset.json` in staging and again after the final rename.
+
+`--overwrite` cannot bypass a different scan ID, or an existing nonempty target
+whose identity cannot be verified. A matching scan ID permits an explicitly
+requested overwrite. Historical input cannot overwrite an identified target.
+The automatic watcher continues to refuse all existing final directories.
+`move_dzi.py --dry-run` performs checks and reports planned work without creating
+files or destination directories; JPEG job dry runs likewise do not write metadata.
+
+JPEG processing remains native scale. For a manually scaled identified dataset,
+set `config.txt` to the actual output dimensions and `um_per_px = plan.pixel_um /
+scale` before publishing. Metadata uses that effective calibration; mismatches
+between config, declared scale, and DZI dimensions fail before files move. The
+publisher does not silently rewrite user calibration or transform region coverage.

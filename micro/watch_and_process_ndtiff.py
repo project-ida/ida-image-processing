@@ -16,8 +16,10 @@ import uuid
 import xml.etree.ElementTree as ET
 try:
     from .jpeg_tile_dataset import JpegTileDataset, SCHEMA
+    from .viewer_metadata import build_dataset_metadata
 except ImportError:
     from jpeg_tile_dataset import JpegTileDataset, SCHEMA
+    from viewer_metadata import build_dataset_metadata
 import traceback
 import signal
 
@@ -446,8 +448,12 @@ def jpeg_ready(folder, previous):
     return ds, snapshot, snapshot == previous
 
 
-def validate_publication(folder, expected, dimensions, config, overlays=False):
+def validate_publication(folder, expected, dimensions, config, overlays=False, metadata=None):
     """Require exactly the intended layers and every DZI tile before publication."""
+    if metadata is not None:
+        published = json.loads((folder/"dataset.json").read_text(encoding="utf-8"))
+        if published != metadata:
+            raise ValueError("Published dataset.json differs from acquisition identity")
     actual = {p.name for p in folder.glob("*.dzi")}
     if actual != set(expected):
         raise ValueError(f"Unexpected DZI layer set: {actual}; expected {set(expected)}")
@@ -507,11 +513,11 @@ def run_jpeg_processing(folder, script_dir, destination, dry_run=False):
         [sys.executable, str(script_dir.parent/"create_metric_grid.py"), str(folder)],
         [sys.executable, str(script_dir.parent/"create_stitching_grid.py"), str(folder), "--scale", "1.0"],
         [sys.executable, str(script_dir.parent/"move_dzi.py"), "--dzi-origin", str(stitched),
-         "--dzi-destination", str(stage), "--folder-name-override", folder.name],
+         "--dzi-destination", str(stage), "--acquisition-dir", str(folder), "--folder-name-override", folder.name],
     ]
     if dry_run:
         for command in commands:
-            log_ds(folder, "Would run: " + " ".join(command), dry_run=True)
+            print("Would run: " + " ".join(command))
         return True
     state = dict(status="running", attempt=str(attempt), staging=str(stage), destination=str(final))
     # Exclusive claim also prevents two watchers from starting the same JPEG job.
@@ -532,6 +538,7 @@ def run_jpeg_processing(folder, script_dir, destination, dry_run=False):
         expected = [f"{folder.name}_Z{z}_{'rgb' if ds.layer_channel(z) == 'rgb' else 'Gray'}.dzi"
                     for z in ds.layers]
         config = (folder/"config.txt").read_bytes()
+        metadata = build_dataset_metadata(folder)
         log_ds(folder, "Dataset metadata/headers validated. Processing started. " + ", ".join(
             f"Z{z}={ds.layer_channel(z)} UInt8" for z in ds.layers))
         attempt.mkdir(parents=True)
@@ -548,7 +555,7 @@ def run_jpeg_processing(folder, script_dir, destination, dry_run=False):
             with (folder/LOG_NAME).open("a", encoding="utf-8") as output:
                 subprocess.run(command, check=True, stdout=output, stderr=subprocess.STDOUT)
         staged = stage/folder.name
-        validate_publication(staged, expected, ds.canvas_size, config, overlays=True)
+        validate_publication(staged, expected, ds.canvas_size, config, overlays=True, metadata=metadata)
         if source_snapshot(ds) != before:
             raise ValueError("Source files changed before publication")
         destination.mkdir(parents=True, exist_ok=True)
@@ -556,7 +563,7 @@ def run_jpeg_processing(folder, script_dir, destination, dry_run=False):
             raise FileExistsError(f"Viewer destination appeared during processing: {final}")
         # Atomic on the intended single-filesystem deployment; no copy fallback.
         staged.rename(final)
-        validate_publication(final, expected, ds.canvas_size, config, overlays=True)
+        validate_publication(final, expected, ds.canvas_size, config, overlays=True, metadata=metadata)
         state["status"] = "complete"
         write_jpeg_state(folder, state)
         log_ds(folder, f"Successfully deployed JPEG dataset to {final}")
